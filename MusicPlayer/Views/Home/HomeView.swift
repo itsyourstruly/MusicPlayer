@@ -90,7 +90,9 @@ public struct HomeView: View {
             .padding(.horizontal, 16)
             .padding(.vertical, 16)
             .padding(.bottom, 140) // Padding for floating mini player and tab bar
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(libraryStore.settings.appTheme.backgroundColor.ignoresSafeArea())
         .navigationTitle(AppCapitalization.format("HOME", enabled: isCaps))
         .navigationBarTitleDisplayMode(.large)
@@ -389,7 +391,7 @@ public struct HomeView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 6) {
                                     AlbumArtworkView(
-                                        artworkKey: track.artworkKey,
+                                        artworkKey: libraryStore.resolvedArtworkKey(for: track),
                                         title: track.title,
                                         subtitle: track.artist,
                                         cornerRadius: 8

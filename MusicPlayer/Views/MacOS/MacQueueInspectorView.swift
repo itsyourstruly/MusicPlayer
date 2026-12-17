@@ -101,7 +101,7 @@ public struct MacQueueInspectorView: View {
 
             HStack(spacing: 8) {
                 AlbumArtworkView(
-                    artworkKey: track.artworkKey,
+                    artworkKey: libraryStore.resolvedArtworkKey(for: track),
                     title: track.album,
                     subtitle: track.artist,
                     cornerRadius: 4
@@ -169,6 +169,7 @@ public struct MacQueueInspectorView: View {
                             MacQueueRowView(
                                 index: index + 1,
                                 track: track,
+                                artworkKey: libraryStore.resolvedArtworkKey(for: track),
                                 onPlay: { playerService.playTrackInQueue(at: index) },
                                 onRemove: { playerService.removeQueueItem(at: index) }
                             )
@@ -188,6 +189,7 @@ private struct MacQueueRowView: View {
     let index: Int
     // Track
     let track: Track
+    let artworkKey: String?
     // On play
     let onPlay: () -> Void
     // On remove
@@ -205,7 +207,7 @@ private struct MacQueueRowView: View {
                 .frame(width: 18, alignment: .center)
 
             AlbumArtworkView(
-                artworkKey: track.artworkKey,
+                artworkKey: artworkKey,
                 title: track.album,
                 subtitle: track.artist,
                 cornerRadius: 3

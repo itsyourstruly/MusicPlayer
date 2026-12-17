@@ -60,6 +60,7 @@ public struct ArtistsListView: View {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         listBody
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .id("artistsStandaloneTop")
                     }
                     .scrollDismissesKeyboard(.interactively)
@@ -71,6 +72,7 @@ public struct ArtistsListView: View {
                         proxy.scrollTo("artistsStandaloneTop", anchor: .top)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(libraryStore.settings.appTheme.backgroundColor.ignoresSafeArea())
                 .searchable(
                     text: $localSearchQuery,

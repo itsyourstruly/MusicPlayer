@@ -17,20 +17,21 @@ public actor DuplicateDetectionService {
     // MARK: - Main Analysis Entry Point
 
     /// Analyzes a collection of tracks and returns detected duplicate clusters.
-    public func analyzeDuplicates(in tracks: [Track]) -> [DuplicateGroup] {
+    public func analyzeDuplicates(in tracks: [Track], customSeparators: [String] = []) -> [DuplicateGroup] {
         AppLogger.library.info("Starting duplicate analysis across \(tracks.count) tracks...")
         // Ensure preconditions are met before proceeding
         guard tracks.count > 1 else { return [] }
 
-        // Phase 1: Compound-key hash-bucketed grouping by normalized title + artist + album
+        // Phase 1: Compound-key hash-bucketed grouping by normalized base title + album
+        // (Omits artist from the bucket key so tracks with "(feat. ...)" in the title
+        //  land in the same bucket as tracks listing all artists in the artist tag.)
         var buckets: [String: [Int]] = [:]
         buckets.reserveCapacity(tracks.count)
 
         for i in 0..<tracks.count {
             let titleKey = normalizeTitle(tracks[i].title).groupingKey
-            let artistKey = normalizeArtist(tracks[i].artist)
             let albumKey = normalizeAlbum(tracks[i].album)
-            let compoundKey = "\(titleKey)|\(artistKey)|\(albumKey)"
+            let compoundKey = "\(titleKey)|\(albumKey)"
             buckets[compoundKey, default: []].append(i)
         }
 
@@ -45,7 +46,7 @@ public actor DuplicateDetectionService {
                     // Skip if already in the same group
                     if uf.find(idxA) == uf.find(idxB) { continue }
 
-                    if isDuplicate(tracks[idxA], tracks[idxB]) {
+                    if isDuplicate(tracks[idxA], tracks[idxB], customSeparators: customSeparators) {
                         uf.union(idxA, idxB)
                     }
                 }
@@ -66,32 +67,53 @@ public actor DuplicateDetectionService {
         for (_, memberIndices) in groupMap where memberIndices.count > 1 {
             let cluster = memberIndices.map { tracks[$0] }
 
-            // Score each candidate
-            let candidates: [DuplicateCandidate] = cluster.map { track in
-                let (score, breakdown) = calculateQualityScore(for: track)
-                return DuplicateCandidate(track: track, qualityScore: score, scoreBreakdown: breakdown, isRecommended: false)
+            // Score each candidate and collect tie-breaker metadata
+            let scoredEntries: [(track: Track, score: Int, breakdown: [String: Int], hasFeatInTitle: Bool, tagArtistCount: Int)] = cluster.map { track in
+                let (score, breakdown) = calculateQualityScore(for: track, customSeparators: customSeparators)
+                let featInTitle = hasFeaturedArtistInTitle(track.title, customSeparators: customSeparators)
+                let tagCount = taggedArtists(for: track.artist, customSeparators: customSeparators).count
+                return (track: track, score: score, breakdown: breakdown, hasFeatInTitle: featInTitle, tagArtistCount: tagCount)
             }
 
-            // Find highest score candidate
-            let maxScore = candidates.map { $0.qualityScore }.max() ?? 0
-            // Mark the highest-scoring candidate(s) as recommended
-            let evaluatedCandidates = candidates.map { cand in
+            // Sort deterministically: highest score, then clean title (artists in tags), then more tagged artists, then larger file, then path
+            let sortedEntries = scoredEntries.sorted { lhs, rhs in
+                if lhs.score != rhs.score {
+                    return lhs.score > rhs.score
+                }
+                if lhs.hasFeatInTitle != rhs.hasFeatInTitle {
+                    return !lhs.hasFeatInTitle
+                }
+                if lhs.tagArtistCount != rhs.tagArtistCount {
+                    return lhs.tagArtistCount > rhs.tagArtistCount
+                }
+                let lhsSize = lhs.track.fileInfo?.fileSizeBytes ?? 0
+                let rhsSize = rhs.track.fileInfo?.fileSizeBytes ?? 0
+                if lhsSize != rhsSize {
+                    return lhsSize > rhsSize
+                }
+                return lhs.track.url.path < rhs.track.url.path
+            }
+
+            // Mark only the single winning candidate as recommended
+            let evaluatedCandidates: [DuplicateCandidate] = sortedEntries.enumerated().map { index, entry in
                 DuplicateCandidate(
-                    track: cand.track,
-                    qualityScore: cand.qualityScore,
-                    scoreBreakdown: cand.scoreBreakdown,
-                    isRecommended: cand.qualityScore == maxScore
+                    track: entry.track,
+                    qualityScore: entry.score,
+                    scoreBreakdown: entry.breakdown,
+                    isRecommended: index == 0
                 )
             }
 
-            // Build group identity from the first track
-            let first = cluster[0]
-            let normTitle = normalizeTitle(first.title).normalized
-            let normArtist = normalizeArtist(first.artist)
-            let normAlbum = normalizeAlbum(first.album)
-            let groupID = "\(normArtist)_\(normAlbum)_\(normTitle)".lowercased()
+            // Build group identity from the winning primary candidate (clean title & stable artist key)
+            let primary = sortedEntries[0].track
+            let normTitle = normalizeTitle(primary.title).normalized
+            let normArtist = normalizeArtist(primary.artist)
+            let normAlbum = normalizeAlbum(primary.album)
+            let sortedArtistKey = canonicalArtistSet(for: primary, customSeparators: customSeparators).sorted().joined(separator: ",")
+            let groupArtistKey = sortedArtistKey.isEmpty ? normArtist : sortedArtistKey
+            let groupID = "\(groupArtistKey)_\(normAlbum)_\(normTitle)".lowercased()
 
-            let recommendedID = evaluatedCandidates.first(where: { $0.isRecommended })?.track.id ?? first.id
+            let recommendedID = evaluatedCandidates.first?.track.id ?? primary.id
 
             let group = DuplicateGroup(
                 id: groupID,
@@ -111,8 +133,8 @@ public actor DuplicateDetectionService {
     // MARK: - Multi-Signal Duplicate Verification
 
     /// Evaluates whether two tracks are duplicates using a multi-signal scoring approach.
-    /// Strictly requires matching track title, artist, and album.
-    public func isDuplicate(_ a: Track, _ b: Track) -> Bool {
+    /// Strictly requires matching track title, artist (combining artist tags and title features), and album.
+    public func isDuplicate(_ a: Track, _ b: Track, customSeparators: [String] = []) -> Bool {
         // Fast exact file path check
         if a.url == b.url { return true }
 
@@ -128,10 +150,8 @@ public actor DuplicateDetectionService {
         let versionPenalty = scoreVersionGuard(titleInfoA.versionModifier, titleInfoB.versionModifier)
         if versionPenalty < 0 { return false }
 
-        // Signal 3: Artist match (required gate: identical or canonical equivalent artist)
-        let normArtistA = normalizeArtist(a.artist)
-        let normArtistB = normalizeArtist(b.artist)
-        let artistScore = scoreArtistMatch(normArtistA, normArtistB)
+        // Signal 3: Artist match (compares canonical combined artists across tags + featured title credits)
+        let artistScore = scoreArtistMatch(a, b, customSeparators: customSeparators)
         guard artistScore > 0 else { return false }
 
         // Signal 4: Album match (required gate: identical album)
@@ -167,22 +187,66 @@ public actor DuplicateDetectionService {
         return 0
     }
 
-    /// Scores artist similarity. Returns 0-25 points.
-    private func scoreArtistMatch(_ normA: String, _ normB: String) -> Int {
-        // Exact match
-        if normA == normB { return 25 }
+    /// Scores artist similarity across raw tags and featured credits extracted from track titles.
+    /// Returns 0-25 points.
+    private func scoreArtistMatch(_ a: Track, _ b: Track, customSeparators: [String] = []) -> Int {
+        let normA = normalizeArtist(a.artist)
+        let normB = normalizeArtist(b.artist)
 
         // Both unknown - only match if both are explicitly unknown
-        if normA == "unknown artist" && normB == "unknown artist" { return 15 }
+        if normA == "unknown artist" && normB == "unknown artist" {
+            let featA = extractFeaturedArtistsFromTitle(a.title, customSeparators: customSeparators)
+            let featB = extractFeaturedArtistsFromTitle(b.title, customSeparators: customSeparators)
+            if featA.isEmpty && featB.isEmpty { return 15 }
+        }
 
         // If one is unknown and the other is known, they do not match
         if normA == "unknown artist" || normB == "unknown artist" { return 0 }
 
-        // High similarity Levenshtein for minor typos/punctuation
+        // Compare canonical combined artist sets (artist tag tokens + featured title credits)
+        let setA = canonicalArtistSet(for: a, customSeparators: customSeparators)
+        let setB = canonicalArtistSet(for: b, customSeparators: customSeparators)
+
+        if !setA.isEmpty && !setB.isEmpty {
+            if setA == setB {
+                return 25
+            }
+
+            if setA.count == setB.count && artistSetsFuzzyMatch(setA, setB) {
+                return 22
+            }
+
+            let featInTitleA = hasFeaturedArtistInTitle(a.title, customSeparators: customSeparators)
+            let featInTitleB = hasFeaturedArtistInTitle(b.title, customSeparators: customSeparators)
+            if featInTitleA || featInTitleB || setA.count > 1 || setB.count > 1 {
+                return 0
+            }
+        }
+
+        // Fallback for single-artist strings
+        if normA == normB { return 25 }
+
         let similarity = levenshteinSimilarityPreNormalized(normA, normB)
         if similarity >= 0.92 { return 20 }
 
         return 0
+    }
+
+    /// Verifies whether two equal-sized artist token sets have a one-to-one high-similarity match.
+    private func artistSetsFuzzyMatch(_ setA: Set<String>, _ setB: Set<String>) -> Bool {
+        guard setA.count == setB.count else { return false }
+        var remainingB = Array(setB)
+        for tokenA in setA {
+            if let exactIdx = remainingB.firstIndex(of: tokenA) {
+                remainingB.remove(at: exactIdx)
+                continue
+            }
+            guard let fuzzyIdx = remainingB.firstIndex(where: { levenshteinSimilarityPreNormalized(tokenA, $0) >= 0.92 }) else {
+                return false
+            }
+            remainingB.remove(at: fuzzyIdx)
+        }
+        return true
     }
 
     /// Scores duration proximity. Returns 0-20 points.
@@ -226,10 +290,10 @@ public actor DuplicateDetectionService {
         return -100
     }
 
-    // MARK: - Quality Scoring (unchanged logic, preserved for DuplicateCandidate)
+    // MARK: - Quality Scoring
 
     /// Computes a comprehensive quality and accuracy score for a track.
-    public func calculateQualityScore(for track: Track) -> (score: Int, breakdown: [String: Int]) {
+    public func calculateQualityScore(for track: Track, customSeparators: [String] = []) -> (score: Int, breakdown: [String: Int]) {
         // Score
         var score = 0
         // Breakdown
@@ -270,6 +334,14 @@ public actor DuplicateDetectionService {
         if track.artworkKey != nil {
             score += 25
             breakdown["Artwork"] = 25
+        }
+
+        // Prefer clean titles where multi-artist credits live in the artist tag rather than "(feat. ...)" in the title
+        let featInTitle = hasFeaturedArtistInTitle(track.title, customSeparators: customSeparators)
+        let tagArtistCount = taggedArtists(for: track.artist, customSeparators: customSeparators).count
+        if !featInTitle && tagArtistCount > 1 {
+            score += 15
+            breakdown["Tagged Artists"] = 15
         }
 
         // 2. Audio Format & Codec Fidelity
@@ -362,11 +434,104 @@ public actor DuplicateDetectionService {
         return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
 
-    /// Pattern to match feat./ft./featuring tags in titles.
-    private static let featRegex: NSRegularExpression? = {
-        let pattern = #"[\(\[\{]?\s*(?:feat\.?|ft\.?|featuring)\s+[^\)\]\}]+[\)\]\}]?"#
+    /// Pattern to match and capture featured artists in titles without false-matching bare "with" in song titles.
+    /// Matches bracketed `(feat./ft./featuring/with X)`, `[feat./ft./featuring/with X]`, `{feat./ft./featuring/with X}`,
+    /// trailing `feat./ft./featuring X`, or trailing `- with X`.
+    private static let titleFeatureExtractRegex: NSRegularExpression? = {
+        let pattern = #"(?:[\(\[\{]\s*(?:feat\.?|ft\.?|featuring|with)\s+([^\)\]\}]+)[\)\]\}]|(?:\s+-\s+|\s+)(?:feat\.?|ft\.?|featuring)\s+(.+)$|\s+-\s+with\s+(.+)$)"#
         return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
     }()
+
+    /// Pattern to strip feat./ft./featuring/with feature credits from titles and artist tags.
+    private static let featRegex: NSRegularExpression? = {
+        let pattern = #"(?:[\(\[\{]\s*(?:feat\.?|ft\.?|featuring|with)\s+[^\)\]\}]+[\)\]\}]|(?:\s+-\s+|\s+)(?:feat\.?|ft\.?|featuring)\s+.+$|\s+-\s+with\s+.+$)"#
+        return try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+    }()
+
+    /// Extracts featured artist names from a track title (e.g. `"Song (feat. Artist B)"` -> `["Artist B"]`).
+    private func extractFeaturedArtistsFromTitle(_ text: String, customSeparators: [String] = []) -> [String] {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let regex = Self.titleFeatureExtractRegex else { return [] }
+
+        let nsText = trimmed as NSString
+        let matches = regex.matches(in: trimmed, options: [], range: NSRange(location: 0, length: nsText.length))
+        guard !matches.isEmpty else { return [] }
+
+        var results: [String] = []
+        for match in matches {
+            for groupIdx in 1...3 {
+                let range = match.range(at: groupIdx)
+                guard range.location != NSNotFound && range.length > 0 else { continue }
+                let captured = nsText.substring(with: range)
+                for parsed in ArtistParser.parseArtists(from: captured, customSeparators: customSeparators) {
+                    let clean = parsed.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty && !ArtistParser.isGenericArtistName(clean) {
+                        results.append(clean)
+                    }
+                }
+            }
+        }
+        return results
+    }
+
+    /// Returns `true` when the title contains at least one recognizable featured artist credit.
+    private func hasFeaturedArtistInTitle(_ title: String, customSeparators: [String] = []) -> Bool {
+        !extractFeaturedArtistsFromTitle(title, customSeparators: customSeparators).isEmpty
+    }
+
+    /// Parses individual non-generic artists from the track's `artist` tag.
+    private func taggedArtists(for rawArtist: String, customSeparators: [String] = []) -> [String] {
+        let embeddedFeat = extractFeaturedArtistsFromTitle(rawArtist, customSeparators: customSeparators)
+        var stripped = rawArtist
+        if !embeddedFeat.isEmpty, let reg = Self.featRegex {
+            let range = NSRange(location: 0, length: stripped.utf16.count)
+            stripped = reg.stringByReplacingMatches(in: stripped, options: [], range: range, withTemplate: "")
+        }
+
+        var combined: [String] = []
+        for parsed in ArtistParser.parseArtists(from: stripped, customSeparators: customSeparators) {
+            let clean = parsed.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !ArtistParser.isGenericArtistName(clean) {
+                combined.append(clean)
+            }
+        }
+        for feat in embeddedFeat {
+            if !combined.contains(where: { $0.caseInsensitiveCompare(feat) == .orderedSame }) {
+                combined.append(feat)
+            }
+        }
+        return combined
+    }
+
+    /// Normalizes a single artist token canonically, folding accents/symbols and stripping a leading `"the "`.
+    private func normalizeArtistToken(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !ArtistParser.isGenericArtistName(trimmed) else { return "" }
+        let key = ArtistParser.canonicalArtistKey(trimmed)
+        guard !key.isEmpty else { return "" }
+        if key.hasPrefix("the ") && key.count > 4 {
+            return String(key.dropFirst(4))
+        }
+        return key
+    }
+
+    /// Returns the combined canonical set of artists from both `track.artist` and featured credits in `track.title`.
+    private func canonicalArtistSet(for track: Track, customSeparators: [String] = []) -> Set<String> {
+        var tokens = Set<String>()
+        for artist in taggedArtists(for: track.artist, customSeparators: customSeparators) {
+            let norm = normalizeArtistToken(artist)
+            if !norm.isEmpty {
+                tokens.insert(norm)
+            }
+        }
+        for feat in extractFeaturedArtistsFromTitle(track.title, customSeparators: customSeparators) {
+            let norm = normalizeArtistToken(feat)
+            if !norm.isEmpty {
+                tokens.insert(norm)
+            }
+        }
+        return tokens
+    }
 
     /// Pattern to strip noise tags (remastered, explicit, clean, etc.) from titles.
     private static let noiseRegex: NSRegularExpression? = {

@@ -110,12 +110,25 @@ nonisolated public enum DiscographyClassifier {
 
     private static let alternateSecondaries: Set<String> = ["remix", "live", "dj-mix", "demo"]
     private static let originalVersions: Set<String> = ["original", "standard", "album"]
+    private static let deluxeExcludedTokens: Set<String> = [
+        "remix", "remixes", "live", "instrumental", "instrumentals",
+        "acapella", "acapellas", "slowed", "unplugged", "alternate",
+        "alternates", "demo", "acoustic"
+    ]
     private static let qualifierWords: Set<String> = [
-        "deluxe", "expanded", "anniversary", "remaster", "remastered", "edition", "complete",
+        "expanded", "anniversary", "remaster", "remastered", "edition", "complete",
         "platinum", "reloaded", "bonus", "extended", "alternate", "alternates", "instrumental",
         "instrumentals", "acapella", "acapellas", "remix", "remixes", "slowed", "unplugged", "live"
     ]
     private static let qualifierPhrases: [[String]] = [["chopped", "and", "screwed"], ["sped", "up"]]
+
+    private static func isDeluxeQualifierTokens(_ tokens: [String]) -> Bool {
+        tokens.contains("deluxe") && !tokens.contains(where: { deluxeExcludedTokens.contains($0) })
+    }
+
+    private static func isDeluxeVersion(_ version: String) -> Bool {
+        isDeluxeQualifierTokens(SearchNormalizer.rawTokens(SearchNormalizer.fold(version)))
+    }
 
     /// Section for an album on `artistName`'s page, or nil if it does not belong there.
     public static func section(for album: Album, artistName: String, joinedArtists: [String]) -> DiscographySection? {
@@ -140,7 +153,8 @@ nonisolated public enum DiscographyClassifier {
             default: break
             }
             // Row 3
-            if let version = info.version?.lowercased(), !version.isEmpty, !originalVersions.contains(version) {
+            if let version = info.version?.lowercased(), !version.isEmpty,
+               !originalVersions.contains(version), !isDeluxeVersion(version) {
                 return .alternates
             }
         }
@@ -176,10 +190,22 @@ nonisolated public enum DiscographyClassifier {
     }
 
     /// True when the title carries a bracketed or final " - " qualifier naming an alternate version.
+    /// Deluxe editions stay in the main Albums section unless explicitly paired with a remix, live, or alternate audio qualifier.
     public static func hasAlternateQualifier(_ title: String) -> Bool {
         let parts = SearchNormalizer.splitTitle(title)
-        for qualifier in parts.qualifiers {
-            let tokens = SearchNormalizer.rawTokens(SearchNormalizer.fold(qualifier))
+        let tokenized = parts.qualifiers.map { SearchNormalizer.rawTokens(SearchNormalizer.fold($0)) }
+        let hasPureDeluxe = tokenized.contains(where: isDeluxeQualifierTokens)
+        let hasExcludedAlternate = tokenized.contains { tokens in
+            tokens.contains(where: { deluxeExcludedTokens.contains($0) }) ||
+            qualifierPhrases.contains { phrase in
+                tokens.count >= phrase.count &&
+                (0...(tokens.count - phrase.count)).contains { Array(tokens[$0..<($0 + phrase.count)]) == phrase }
+            }
+        }
+        if hasPureDeluxe && !hasExcludedAlternate {
+            return false
+        }
+        for tokens in tokenized {
             if tokens.contains(where: { qualifierWords.contains($0) }) { return true }
             for phrase in qualifierPhrases where tokens.count >= phrase.count {
                 for start in 0...(tokens.count - phrase.count) where Array(tokens[start..<start + phrase.count]) == phrase {

@@ -338,6 +338,9 @@ public struct ContentView: View {
         playerService.onResolveTrack = { [weak libraryStore] trackID in
             libraryStore?.tracksByID[trackID]
         }
+        playerService.onResolveArtworkKey = { [weak libraryStore] track in
+            libraryStore?.resolvedArtworkKey(for: track)
+        }
 
         // Weak capture prevents a retain cycle between the service and the store
         playerService.onTrackPlay = { [weak libraryStore] trackID in

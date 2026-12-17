@@ -218,6 +218,8 @@ nonisolated public struct SearchContext: Sendable {
 /// never scans the whole library (mirrors LibraryStore.findAlbum resolution order).
 nonisolated struct SearchAlbumLookup: Sendable {
     let generation: UInt64
+    /// Track id -> owning library album for O(1) exact track-to-album attribution.
+    var byTrackID: [UUID: Album] = [:]
     /// Punctuation-preserving identity key -> albums (never collapses distinct ids).
     var byIdentityKey: [String: [Album]] = [:]
     /// Lowercased title -> albums in that title bucket.
@@ -241,8 +243,12 @@ nonisolated struct SearchAlbumLookup: Sendable {
 
         // Stable album order (dictionary order is arbitrary) so "first match" is deterministic.
         let albums = ctx.albumsByID.values.sorted { $0.id < $1.id }
+        lookup.byTrackID.reserveCapacity(ctx.tracksByID.count)
         lookup.byIdentityKey.reserveCapacity(albums.count)
         for album in albums {
+            for track in album.tracks where lookup.byTrackID[track.id] == nil {
+                lookup.byTrackID[track.id] = album
+            }
             lookup.byIdentityKey[album.identityKey, default: []].append(album)
             lookup.byLowercasedTitle[album.title.lowercased(), default: []].append(album)
             let clusterKey = cluster(album.title)
@@ -1754,7 +1760,8 @@ nonisolated public final class SearchEngine: @unchecked Sendable {
             let artistName = track.artist.isEmpty ? "Unknown Artist" : track.artist
             let artistKey = ArtistParser.canonicalArtistKey(artistName)
             let albumTitle = track.album.isEmpty ? "Singles" : track.album
-            let albumKey = "\(artistKey)_\(albumTitle.lowercased())"
+            let directAlbum = lookup.byTrackID[track.id]
+            let albumKey = "\(artistKey)_\(directAlbum?.id ?? albumTitle.lowercased())"
 
             if artistKeyToArtist[artistKey] == nil {
                 artistKeyToArtist[artistKey] = lookup.resolveArtist(name: artistName, context: ctx)
@@ -1764,7 +1771,8 @@ nonisolated public final class SearchEngine: @unchecked Sendable {
             }
 
             if albumKeyToAlbum[albumKey] == nil {
-                albumKeyToAlbum[albumKey] = lookup.resolveAlbum(title: albumTitle, artist: artistName, context: ctx)
+                albumKeyToAlbum[albumKey] = directAlbum
+                    ?? lookup.resolveAlbum(title: albumTitle, artist: track.albumArtist ?? artistName, context: ctx)
                     ?? Album(title: albumTitle, artist: artistName, tracks: [track])
                 artistKeyToOrderedAlbumKeys[artistKey]?.append(albumKey)
                 albumKeyToTracks[albumKey] = []

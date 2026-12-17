@@ -12,6 +12,7 @@ public struct MiniPlayerView: View {
     )
     @State private var dragOffset: CGSize = .zero
     @Environment(\.isCapitalizationEnabled) private var isCaps: Bool
+    @Environment(LibraryStore.self) private var libraryStore: LibraryStore?
 
     // Initialize with configured properties
     public init(
@@ -25,10 +26,11 @@ public struct MiniPlayerView: View {
     // Main view layout structure
     public var body: some View {
         if let track = playerService.currentTrack {
+            let resolvedArtKey = libraryStore?.resolvedArtworkKey(for: track) ?? track.artworkKey
             HStack(spacing: 12) {
                 // Leading Album Artwork Thumbnail
                 AlbumArtworkView(
-                    artworkKey: track.artworkKey,
+                    artworkKey: resolvedArtKey,
                     title: track.album,
                     subtitle: track.artist,
                     cornerRadius: 8
@@ -139,10 +141,10 @@ public struct MiniPlayerView: View {
                     }
             )
             // Async lifecycle task
-            .task(id: track.artworkKey) {
+            .task(id: resolvedArtKey) {
                 // New palette
                 let newPalette = await ArtworkColorExtractor.shared.extractPrimaryColor(
-                    for: track.artworkKey,
+                    for: resolvedArtKey,
                     fallback: Color.appSecondaryBackground
                 )
                 withAnimation(.easeInOut(duration: 0.65)) {

@@ -331,6 +331,15 @@ public actor ArtworkCacheService {
 
     private static let maxVisibleRetries = 4
 
+    private nonisolated static func isLocalArtworkKey(_ key: String) -> Bool {
+        key.hasPrefix("album_art_")
+    }
+
+    /// Pure local `album_art_*` keys skip remote requests unless a server source registered an endpoint for them.
+    private nonisolated static func allowsRemoteFetch(for key: String) -> Bool {
+        !isLocalArtworkKey(key) || ServerArtworkRegistry.shared.hasEndpoint(for: key)
+    }
+
     private func decodeOnce(
         key: String,
         maxDimension: CGFloat,
@@ -353,7 +362,7 @@ public actor ArtworkCacheService {
             bucket: bucket,
             isFullRes: isFullRes,
             rawData: rawDataCache.object(forKey: key as NSString) as Data?,
-            allowRemote: !isNegativelyCached(key)
+            allowRemote: Self.allowsRemoteFetch(for: key) && !isNegativelyCached(key)
         )
         return await inFlightDecodes.run(targetKey, priority: priority) { [weak self] in
             let outcome = await ArtworkCacheService.produce(request)
@@ -378,6 +387,13 @@ public actor ArtworkCacheService {
         }
         if outcome.wroteThumbnail {
             knownPersistedKeys.insert(key)
+            if isFullRes {
+                rawDataCache.removeObject(forKey: key as NSString)
+                for size in Self.thumbnailBuckets {
+                    decodedImageCache.removeObject(forKey: "\(key)_\(size)" as NSString)
+                    bucketAliases["\(key)_\(size)"] = nil
+                }
+            }
         }
         if outcome.remoteNotFound {
             markNotFound(key)
@@ -661,7 +677,7 @@ public actor ArtworkCacheService {
     public func loadArtworkAsync(key: String, fullResolution: Bool = false) async -> Data? {
         guard !key.isEmpty else { return nil }
         let stem = cacheDirectoryURL.appendingPathComponent(sanitizedKey(key)).path
-        let allowRemote = !isNegativelyCached(key)
+        let allowRemote = Self.allowsRemoteFetch(for: key) && !isNegativelyCached(key)
         let loader = ArtworkCacheService.remoteArtworkLoader
         if fullResolution {
             for suffix in ["_orig.art", "_full.art"] {
@@ -712,6 +728,11 @@ public actor ArtworkCacheService {
         decodedImageCache.removeAllObjects()
         bucketAliases.removeAll()
         knownPersistedKeys.removeAll()
+        negativeKeys.removeAll()
+        negativeLoaded = true
+        negativeSaveTask?.cancel()
+        negativeSaveTask = nil
+        try? fileManager.removeItem(at: Self.negativeCacheURL)
         try? fileManager.removeItem(at: cacheDirectoryURL)
         try? fileManager.createDirectory(at: cacheDirectoryURL, withIntermediateDirectories: true)
         AppLogger.storage.info("Artwork cache purged successfully.")

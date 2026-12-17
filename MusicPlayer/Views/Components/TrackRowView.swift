@@ -61,6 +61,7 @@ public struct TrackRowView: View {
 
     @Environment(\.appTheme) private var appTheme
     @Environment(\.isCapitalizationEnabled) private var isCaps: Bool
+    @Environment(LibraryStore.self) private var envLibraryStore: LibraryStore?
     @GestureState private var gestureDragOffset: CGFloat = 0
     @State private var dragOffset: CGFloat = 0
     @State private var isTapPlayNextTriggered: Bool = false
@@ -697,9 +698,10 @@ public struct TrackRowView: View {
     }
 
     private var albumThumbnailView: some View {
-        ZStack(alignment: .bottomTrailing) {
+        let resolvedArtKey = (quickAddLibraryStore ?? envLibraryStore)?.resolvedArtworkKey(for: track) ?? track.artworkKey
+        return ZStack(alignment: .bottomTrailing) {
             AlbumArtworkView(
-                artworkKey: track.artworkKey,
+                artworkKey: resolvedArtKey,
                 title: track.album,
                 subtitle: track.artist,
                 cornerRadius: 6

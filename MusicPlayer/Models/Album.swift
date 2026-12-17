@@ -93,7 +93,8 @@ nonisolated public struct Album: Identifiable, Codable, Sendable, Hashable {
         self.normalizedTitle = record.normalizedTitle
         self.normalizedArtist = record.normalizedArtist
         self.searchTokens = record.searchTokens
-        self.resolvedYear = record.resolvedYear
+        self.resolvedYear = (record.resolvedYear ?? record.year).flatMap { $0 > 0 ? $0 : nil }
+            ?? Album.computeResolvedYear(tracks: tracks, fallbackYear: record.year)
         self.mainTracks = mainTracks
         self.alternateTracks = alternateTracks
     }
@@ -397,14 +398,38 @@ nonisolated public struct Album: Identifiable, Codable, Sendable, Hashable {
 
     // MARK: - Artist Attribution
 
+    /// Returns true if `rawName` is locked as a single combined artist by a `joinedArtists` rule.
+    private static func matchesJoinedArtist(_ rawName: String, joinedArtists: [String]) -> Bool {
+        guard !joinedArtists.isEmpty else { return false }
+        let rawCanonical = ArtistParser.canonicalArtistKey(rawName)
+        guard !rawCanonical.isEmpty else { return false }
+        let rawParts = ArtistParser.parseArtists(from: rawName).map { ArtistParser.canonicalArtistKey($0) }
+        for joined in joinedArtists {
+            let joinedCanonical = ArtistParser.canonicalArtistKey(joined)
+            if rawCanonical == joinedCanonical { return true }
+            let joinedParts = ArtistParser.parseArtists(from: joined).map { ArtistParser.canonicalArtistKey($0) }
+            if joinedParts.count > 1 && Set(joinedParts).isSubset(of: Set(rawParts)) {
+                return true
+            }
+        }
+        return false
+    }
+
     /// Server credit keys contain the artist: exact name key first, then the punctuation-insensitive canonical key
-    /// (the same identity `Artist.id` uses), so the merged library artist always finds its server albums.
-    static func serverKeys(_ keys: [String], contain artistName: String) -> Bool {
+    /// and split co-lead tokens when a server sent combined album artists as one string (respecting `joinedArtists`).
+    static func serverKeys(_ keys: [String], contain artistName: String, joinedArtists: [String] = []) -> Bool {
         guard !keys.isEmpty else { return false }
         if keys.contains(ServerCredits.nameKey(artistName)) { return true }
         let canonical = ArtistParser.canonicalArtistKey(artistName)
         guard !canonical.isEmpty else { return false }
-        return keys.contains { ArtistParser.canonicalArtistKey($0) == canonical }
+        for key in keys {
+            if ArtistParser.canonicalArtistKey(key) == canonical { return true }
+            if matchesJoinedArtist(key, joinedArtists: joinedArtists) { continue }
+            for part in ArtistParser.parseArtists(from: key) where ArtistParser.canonicalArtistKey(part) == canonical {
+                return true
+            }
+        }
+        return false
     }
 
     /// Determines if a given artist is a lead creator or primary collaborator on this album.
@@ -415,10 +440,9 @@ nonisolated public struct Album: Identifiable, Codable, Sendable, Hashable {
         let cleanName = artistName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty else { return false }
         // Server-mirrored albums: the server's album-artist list is authoritative. The library artist is resolved
-        // from the server's artist id at grouping time, so a punctuation variant ("Anderson Paak" vs "Anderson .Paak")
-        // of the same artist still matches.
+        // from the server's artist id at grouping time, so punctuation or combined multi-artist strings still match.
         if let keys = albumArtistKeys {
-            return Album.serverKeys(keys, contain: cleanName)
+            return Album.serverKeys(keys, contain: cleanName, joinedArtists: joinedArtists)
         }
         let canonicalCleanName = ArtistParser.canonicalArtistKey(cleanName)
 
@@ -426,6 +450,22 @@ nonisolated public struct Album: Identifiable, Codable, Sendable, Hashable {
         if artist.localizedCaseInsensitiveCompare(cleanName) == .orderedSame ||
            ArtistParser.canonicalArtistKey(artist) == canonicalCleanName {
             return true
+        }
+
+        // Check if the album itself is governed by a joined artist rule before splitting collaborators
+        let albumArtistCanonical = ArtistParser.canonicalArtistKey(artist)
+        for joined in joinedArtists {
+            let joinedCanonical = ArtistParser.canonicalArtistKey(joined)
+            if albumArtistCanonical == joinedCanonical {
+                return canonicalCleanName == joinedCanonical
+            }
+            let joinedParts = ArtistParser.parseArtists(from: joined).map { ArtistParser.canonicalArtistKey($0) }
+            if joinedParts.count > 1 {
+                let albumParts = ArtistParser.parseArtists(from: artist).map { ArtistParser.canonicalArtistKey($0) }
+                if Set(joinedParts).isSubset(of: Set(albumParts)) {
+                    return canonicalCleanName == joinedCanonical
+                }
+            }
         }
 
         // Check if cleanName is one of the co-lead artists parsed from the album's artist string
@@ -451,22 +491,6 @@ nonisolated public struct Album: Identifiable, Codable, Sendable, Hashable {
             }
         }
 
-        // Check if the album itself is governed by a joined artist rule
-        let albumArtistCanonical = ArtistParser.canonicalArtistKey(artist)
-        for joined in joinedArtists {
-            let joinedCanonical = ArtistParser.canonicalArtistKey(joined)
-            if albumArtistCanonical == joinedCanonical {
-                return canonicalCleanName == joinedCanonical
-            }
-            let joinedParts = ArtistParser.parseArtists(from: joined).map { ArtistParser.canonicalArtistKey($0) }
-            if joinedParts.count > 1 {
-                let albumParts = ArtistParser.parseArtists(from: artist).map { ArtistParser.canonicalArtistKey($0) }
-                if Set(joinedParts).isSubset(of: Set(albumParts)) {
-                    return canonicalCleanName == joinedCanonical
-                }
-            }
-        }
-
         // 2. Resolve collaborative album artists using unified logic
         let resolvedAlbumArtists = ArtistParser.resolveAlbumArtists(
             for: tracks,
@@ -487,8 +511,8 @@ nonisolated public struct Album: Identifiable, Codable, Sendable, Hashable {
         guard !cleanName.isEmpty else { return false }
         // Server-mirrored albums: "Appears on" only where the server credits the artist as a track-artist entity.
         if let keys = albumArtistKeys {
-            return !Album.serverKeys(keys, contain: cleanName)
-                && Album.serverKeys(featuredArtistKeys ?? [], contain: cleanName)
+            return !Album.serverKeys(keys, contain: cleanName, joinedArtists: joinedArtists)
+                && Album.serverKeys(featuredArtistKeys ?? [], contain: cleanName, joinedArtists: joinedArtists)
         }
         let canonicalCleanName = ArtistParser.canonicalArtistKey(cleanName)
 
@@ -544,9 +568,13 @@ nonisolated public struct Album: Identifiable, Codable, Sendable, Hashable {
     }
 
     /// Formatted release year string (e.g. `2024` or `UNKNOWN YEAR`).
+    private var effectiveDisplayYear: Int? {
+        if let year = resolvedYear ?? year, year > 0 { return year }
+        return tracks.compactMap { $0.year }.first(where: { $0 > 0 })
+    }
+
     public var formattedYear: String {
-        // Release year
-        if let year = resolvedYear ?? year, year > 0 {
+        if let year = effectiveDisplayYear {
             return String(year)
         }
         return "UNKNOWN YEAR"
@@ -554,13 +582,7 @@ nonisolated public struct Album: Identifiable, Codable, Sendable, Hashable {
 
     /// Display release year string if known (e.g. "2024"), or nil if unknown.
     public var displayYear: String? {
-        if let year = resolvedYear ?? year, year > 0 {
-            return String(year)
-        }
-        if let trackYear = tracks.compactMap({ $0.year }).first(where: { $0 > 0 }) {
-            return String(trackYear)
-        }
-        return nil
+        effectiveDisplayYear.map(String.init)
     }
 
     /// Canonical release type title for top bar display: "ALBUM", "SINGLE", "EP", or "ALTERNATE".

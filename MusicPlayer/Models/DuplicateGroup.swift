@@ -114,11 +114,11 @@ public struct DuplicateGroup: Identifiable, Codable, Sendable, Hashable {
 
     /// Display title for the duplicate group.
     public var displayTitle: String {
-        candidates.first?.track.title ?? normalizedTitle
+        primaryCandidate?.track.title ?? candidates.first?.track.title ?? normalizedTitle
     }
 
     /// Display artist for the duplicate group.
     public var displayArtist: String {
-        candidates.first?.track.artist ?? normalizedArtist
+        primaryCandidate?.track.artist ?? candidates.first?.track.artist ?? normalizedArtist
     }
 }

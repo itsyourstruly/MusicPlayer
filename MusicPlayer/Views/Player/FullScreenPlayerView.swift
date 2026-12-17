@@ -98,12 +98,13 @@ public struct FullScreenPlayerView: View {
             let isPlaying = playerService.playbackStatus.isPlaying
 
             ZStack {
+                let currentArtworkKey = playerService.currentTrack.flatMap { libraryStore.resolvedArtworkKey(for: $0) }
                 // Configurable Player Background (Smooth In-Place Crossfade & Blend Transition)
                 PlayerBackgroundView(
                     style: libraryStore.settings.playerBackgroundStyle,
                     appTheme: libraryStore.settings.appTheme,
                     primaryColor: palette.primaryColor,
-                    artworkKey: playerService.currentTrack?.artworkKey,
+                    artworkKey: currentArtworkKey,
                     overlayOpacity: 0.50
                 )
                 .ignoresSafeArea()
@@ -142,9 +143,9 @@ public struct FullScreenPlayerView: View {
                     }
                 }
             }
-            .task(id: playerService.currentTrack?.artworkKey) {
+            .task(id: playerService.currentTrack.flatMap { libraryStore.resolvedArtworkKey(for: $0) }) {
                 let newPalette = await ArtworkColorExtractor.shared.extractPrimaryColor(
-                    for: playerService.currentTrack?.artworkKey,
+                    for: playerService.currentTrack.flatMap { libraryStore.resolvedArtworkKey(for: $0) },
                     fallback: Color.appSecondaryBackground
                 )
                 withAnimation(.easeInOut(duration: 0.65)) {
@@ -519,7 +520,7 @@ public struct FullScreenPlayerView: View {
             // Front Card: Album Artwork
             if !isArtworkFlipped {
                 AlbumArtworkView(
-                    artworkKey: track.artworkKey,
+                    artworkKey: libraryStore.resolvedArtworkKey(for: track),
                     title: track.album,
                     subtitle: track.artist,
                     cornerRadius: isArtworkRounded ? 22 : 0,
@@ -776,7 +777,7 @@ public struct FullScreenPlayerView: View {
                             }
                         }) {
                             AlbumArtworkView(
-                                artworkKey: track.artworkKey,
+                                artworkKey: libraryStore.resolvedArtworkKey(for: track),
                                 title: track.album,
                                 subtitle: track.artist,
                                 cornerRadius: 6
@@ -1010,7 +1011,7 @@ public struct FullScreenPlayerView: View {
     // MARK: - Playlist Picker Sheet
 
     private func playlistPickerSheet(for track: Track) -> some View {
-        PlaylistPickerSheet(libraryStore: libraryStore, previewArtworkKey: track.artworkKey) { playlist in
+        PlaylistPickerSheet(libraryStore: libraryStore, previewArtworkKey: libraryStore.resolvedArtworkKey(for: track)) { playlist in
             libraryStore.addTrack(track, toPlaylistID: playlist.id)
             HapticFeedback.notificationSuccess()
             showingPlaylistPicker = false

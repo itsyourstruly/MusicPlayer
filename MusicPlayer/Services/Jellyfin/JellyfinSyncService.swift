@@ -75,6 +75,7 @@ private struct JellyfinAudioItem: Codable, Sendable {
     let albumArtists: [JellyfinNameIdPair]?
     let album: String?
     let productionYear: Int?
+    let premiereDate: String?
     let indexNumber: Int?
     let parentIndexNumber: Int?
     let runTimeTicks: Double?
@@ -96,6 +97,7 @@ private struct JellyfinAudioItem: Codable, Sendable {
         case albumArtists = "AlbumArtists"
         case album = "Album"
         case productionYear = "ProductionYear"
+        case premiereDate = "PremiereDate"
         case indexNumber = "IndexNumber"
         case parentIndexNumber = "ParentIndexNumber"
         case runTimeTicks = "RunTimeTicks"
@@ -944,7 +946,11 @@ public final class JellyfinSyncService: Sendable {
         let artistEntityPairs = (item.artistItems ?? []).filter { !($0.name ?? "").isEmpty }
         let artistEntityNames = artistEntityPairs.compactMap(\.name)
         let genre = item.genres?.first
-        let year = item.productionYear
+        let year: Int? = {
+            if let y = item.productionYear, y > 0 { return y }
+            if let raw = item.premiereDate?.prefix(4), raw.count == 4, let y = Int(raw), y >= 1000 { return y }
+            return nil
+        }()
         let trackNumber = item.indexNumber
         let discNumber = item.parentIndexNumber
 
@@ -1032,19 +1038,14 @@ public final class JellyfinSyncService: Sendable {
         }
         let primaryItemID = item.albumId ?? item.id
         let fallbackItemID: String? = (item.albumId != nil && item.albumId != item.id) ? item.id : nil
-        ServerArtworkRegistry.shared.register(
-            key: artworkKey,
-            link: link,
-            imageId: primaryItemID,
-            fallbackImageId: fallbackItemID
-        )
-        let canonKey = ArtworkCacheService.albumArtworkKey(artist: artist, album: album)
-        if canonKey != artworkKey {
+        let imageVersion = item.albumPrimaryImageTag ?? item.imageTags?["Primary"]
+        if !ServerArtworkRegistry.shared.hasEndpoint(for: artworkKey) {
             ServerArtworkRegistry.shared.register(
-                key: canonKey,
+                key: artworkKey,
                 link: link,
                 imageId: primaryItemID,
-                fallbackImageId: fallbackItemID
+                fallbackImageId: fallbackItemID,
+                version: imageVersion
             )
         }
 
@@ -1053,7 +1054,7 @@ public final class JellyfinSyncService: Sendable {
             artists: artistEntityNames.isEmpty ? (item.artists ?? []) : artistEntityNames,
             artistsAreEntities: true,
             bitDepth: audioStream?.bitDepth,
-            imageVersion: item.albumPrimaryImageTag ?? item.imageTags?["Primary"],
+            imageVersion: imageVersion,
             albumArtistIDs: albumArtistPairs.isEmpty ? nil : albumArtistPairs.map(\.id),
             artistIDs: artistEntityPairs.isEmpty ? nil : artistEntityPairs.map(\.id)
         )

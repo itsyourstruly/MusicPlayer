@@ -238,19 +238,24 @@ public final class LibraryStore {
     // All tracks loaded in the user library
     public private(set) var tracks: [Track] = [] {
         didSet {
+            tracksMutationGeneration &+= 1
             playlistTrackLookupCache = nil
             invalidateSortedCaches()
             libraryContentChanged()
         }
     }
+    @ObservationIgnored private var tracksMutationGeneration: Int = 0
     // Lazily rebuilt ID -> Track index used to resolve playlists; invalidated (O(1)) on every `tracks` mutation,
     // so it never goes stale even where `tracksByID` is only refreshed later by `rebuildAlbumLookups()`.
     @ObservationIgnored private var playlistTrackLookupCache: [UUID: Track]?
     // Fast O(1) indexed lookup for tracks by UUID
     public private(set) var tracksByID: [UUID: Track] = [:]
+    /// Maps each track ID to its parent album's canonical artwork key so player and track UIs match the album.
+    public private(set) var albumArtworkKeyByTrackID: [UUID: String] = [:]
     // Grouped album entities
     public private(set) var albums: [Album] = [] {
         didSet {
+            rebuildAlbumArtworkMap(from: albums)
             invalidateSortedCaches()
             libraryContentChanged()
         }
@@ -365,9 +370,37 @@ public final class LibraryStore {
 
     private func publishLibraryView(_ view: LibraryViewSnapshot) {
         libraryView = view
+        if albumArtworkKeyByTrackID != view.albumArtworkKeyByTrackID {
+            albumArtworkKeyByTrackID = view.albumArtworkKeyByTrackID
+        }
         invalidateSortedCaches()
         libraryViewRevision &+= 1
         prewarmTrackSort()
+    }
+
+    private func rebuildAlbumArtworkMap(from primaryAlbums: [Album], fallback: [Album] = []) {
+        var map: [UUID: String] = [:]
+        map.reserveCapacity(tracks.count)
+        for album in fallback {
+            guard let key = album.effectiveArtworkKey, !key.isEmpty else { continue }
+            for track in album.tracks where map[track.id] == nil {
+                map[track.id] = key
+            }
+        }
+        for album in primaryAlbums {
+            guard let key = album.effectiveArtworkKey, !key.isEmpty else { continue }
+            for track in album.tracks {
+                map[track.id] = key
+            }
+        }
+        if albumArtworkKeyByTrackID != map {
+            albumArtworkKeyByTrackID = map
+        }
+    }
+
+    /// Resolves the canonical album artwork key for a track so player, queue, and track rows match its album.
+    public func resolvedArtworkKey(for track: Track) -> String? {
+        albumArtworkKeyByTrackID[track.id] ?? track.artworkKey
     }
 
     /// Observed counter bumped each time a new Library view is published. The sorted-list getters below
@@ -1370,8 +1403,12 @@ public final class LibraryStore {
 
     // MARK: - Direct Collection Lookups
 
-    /// Finds the album for a playing track: server album id first, then title + album artist (punctuation-safe).
+    /// Finds the album for a playing track: exact track ID membership first, then server album id, then title + album artist (punctuation-safe).
     public func findAlbum(for track: Track) -> Album? {
+        if let direct = activeAlbums.first(where: { $0.tracks.contains(where: { $0.id == track.id }) }) ??
+                        albums.first(where: { $0.tracks.contains(where: { $0.id == track.id }) }) {
+            return album(forID: direct.id) ?? direct
+        }
         if let albumID = track.jellyfinAlbumId, !albumID.isEmpty {
             if let match = albums.first(where: { album in
                 if let gk = album.groupKey, gk == "srv_" + albumID || gk.contains(albumID) { return true }
@@ -2129,11 +2166,23 @@ public final class LibraryStore {
         for track in sourceTracks { JellyfinDownloadManager.shared.deleteDownload(trackId: track.id) }
         ServerArtworkRegistry.shared.removeAll(for: id)
         ServerCatalogStore.shared.remove(sourceID: id)
-        if let link, link.kind != .jellyfin {
-            // Subsonic/Plex artwork keys embed the source ID, so they are never shared with another source.
-            let keys = Set(sourceTracks.compactMap(\.artworkKey))
-            Task { for key in keys { await ArtworkCacheService.shared.removeArtwork(key: key) } }
+        let remainingArtworkKeys = Set(
+            self.tracks.lazy
+                .filter { !removedIDs.contains($0.id) }
+                .compactMap(\.artworkKey)
+        )
+        let unreferencedArtworkKeys = Set(sourceTracks.compactMap(\.artworkKey))
+            .subtracting(remainingArtworkKeys)
+        if !unreferencedArtworkKeys.isEmpty {
+            Task {
+                for key in unreferencedArtworkKeys {
+                    await ArtworkCacheService.shared.removeArtwork(key: key)
+                }
+            }
         }
+        UserDefaults.standard.removeObject(forKey: "jellyfin_library_roots_v1_\(id.uuidString)")
+        UserDefaults.standard.removeObject(forKey: "jellyfin_path_backfill_v1_\(id.uuidString)")
+        _ = link
         settings.serverSources.removeAll { $0.id == id }
         settings.disabledFolderIDs.remove(id)
         jellyfinServerErrors.removeValue(forKey: id)
@@ -2364,24 +2413,39 @@ public final class LibraryStore {
             }.value
 
             var seenSyncIDs = Set<UUID>()
-            var seenSyncPaths = Set<String>()
             var dedupedUpserted: [Track] = []
             dedupedUpserted.reserveCapacity(organizedUpserted.count)
             for track in organizedUpserted {
                 guard seenSyncIDs.insert(track.id).inserted else { continue }
-                if let rel = track.relativePath?.lowercased(), !rel.isEmpty {
-                    guard seenSyncPaths.insert(rel).inserted else { continue }
-                }
                 dedupedUpserted.append(track)
             }
 
-            let newState = await LibraryRepository.shared.applyChangeSet(
+            var newState = await LibraryRepository.shared.applyChangeSet(
                 upserted: dedupedUpserted,
                 removedIDs: removedIDs,
                 settings: self.settings,
                 verifiedGoodDiffs: self.verifiedGoodDiffs,
                 downloadedMetadataCache: self.downloadedMetadataCache
             )
+            // Ensure tracks auto-hidden (e.g. via HIDE DUPLICATES) while applyChangeSet was running are not restored.
+            let autoHiddenIDs = Set(self.hiddenItems.filter { $0.kind == .autoDuplicate }.flatMap { $0.records.map(\.track.id) })
+            let blockedItemIDs = self.settings.removedJellyfinItemIDs
+            let staleHiddenIDs = Set(newState.tracks.compactMap { track -> UUID? in
+                if autoHiddenIDs.contains(track.id) { return track.id }
+                if let itemID = self.hiddenServerItemID(for: track), blockedItemIDs.contains(itemID) { return track.id }
+                return nil
+            })
+            if !staleHiddenIDs.isEmpty {
+                newState = await LibraryRepository.shared.applyChangeSet(
+                    upserted: [],
+                    removedIDs: staleHiddenIDs,
+                    settings: self.settings,
+                    verifiedGoodDiffs: self.verifiedGoodDiffs,
+                    downloadedMetadataCache: self.downloadedMetadataCache
+                )
+            }
+            // Populate server artwork endpoints before publishing the new state so newly rendered views don't miss artwork.
+            ServerArtworkRegistry.shared.populateFromTracks(newState.tracks, servers: self.settings.serverSources)
             self.applyLoadedLibraryState(newState)
             self.applyTrackRemaps(changes.remappedIDs)
             let allTracks = self.tracks
@@ -2401,7 +2465,6 @@ public final class LibraryStore {
             Task.detached(priority: .utility) {
                 Self.saveFast(currentServerTracks, to: serverBinURL, jsonURL: serverJSONURL)
             }
-            ServerArtworkRegistry.shared.populateFromTracks(self.tracks, servers: self.settings.serverSources)
             buildSearchIndex(immediate: false)
             AppLogger.library.info("Jellyfin sync succeeded: \(upserted.count) upserted, \(removedIDs.count) removed for \(serverLink.serverName)")
         } catch {
@@ -2703,8 +2766,8 @@ public final class LibraryStore {
             AppLogger.scanner.warning("Scan of [\(folderName)] was partial (complete: \(scanResult.isComplete), reachedCap: \(scanResult.reachedCap), errors: \(scanResult.errorCount)). Preserved \(preservedTracks.count) cached tracks.")
         }
 
-        // Fast path: nothing in this folder changed, so skip the full library rebuild and saves.
-        if removedFolderIDs.isEmpty && Set(filteredTracks) == Set(folderTracks) {
+        // Fast path: nothing in this folder changed on an incremental scan, so skip the full library rebuild and saves.
+        if !forceFullScan && removedFolderIDs.isEmpty && Set(filteredTracks) == Set(folderTracks) {
             self.settings.lastScanDate = Date()
             self.scanProgress = 1.0
             self.scanStatusText = "Scan complete for \(folderName). No changes."
@@ -2754,10 +2817,11 @@ public final class LibraryStore {
         saveEnrichmentCache()
 
         let currentTracksToSearch = self.tracks.filter { !$0.isJellyfinItem && $0.metadataSource != .server && !self.isTrackExcludedFromTagEnrichment($0) }
+        let customSeparators = self.settings.customArtistSeparators
 
         Task.detached(priority: .utility) { [weak self] in
             guard let self = self else { return }
-            let groups = await DuplicateDetectionService.shared.analyzeDuplicates(in: currentTracksToSearch)
+            let groups = await DuplicateDetectionService.shared.analyzeDuplicates(in: currentTracksToSearch, customSeparators: customSeparators)
             await MainActor.run {
                 self.duplicateGroups = groups
                 self.saveDuplicates()
@@ -3030,7 +3094,7 @@ public final class LibraryStore {
         // Stops at the first resolvable track with artwork instead of resolving the whole playlist.
         let lookup = playlistTrackLookup
         for id in playlist.trackIDs {
-            if let key = lookup[id]?.artworkKey { return key }
+            if let key = albumArtworkKeyByTrackID[id] ?? lookup[id]?.artworkKey { return key }
         }
         return nil
     }
@@ -3116,19 +3180,51 @@ public final class LibraryStore {
     // Precompiled static edition regexes to avoid compilation overhead on every track
     nonisolated(unsafe) private static let editionRegexes: [NSRegularExpression] = {
         let patterns = [
-            #"\s*[\(\[](?:deluxe(?:\s+(?:edition|version|ep|set|package))?|expanded(?:\s+(?:edition|version))?|super\s+deluxe(?:\s+edition)?|special\s+edition|collector'?s?\s+edition|bonus\s+track(?:s)?\s*(?:version|edition)?|international\s+version|anniversary(?:\s+edition)?|remastered(?:\s+edition)?|standard\s+(?:version|edition)|explicit(?:\s+version)?|clean(?:\s+version)?|remix(?:es)?(?:\s+&\s+alternates?)?|alternates?|alternatives?|live(?:\s+recording(?:s)?)?|instrumentals?|acoustics?)[\)\]]"#,
-            #"\s*-\s*(?:deluxe(?:\s+(?:edition|version|ep))?|expanded(?:\s+edition)?|super\s+deluxe|special\s+edition|remastered|anniversary\s+edition|bonus\s+tracks?|remix(?:es)?|alternates?|alternatives?|live|instrumentals?|acoustics?)"#
+            #"\s*[\(\[](?:deluxe(?:\s+(?:edition|version|ep|set|package))?|expanded(?:\s+(?:edition|version))?|super\s+deluxe(?:\s+edition)?|special\s+edition|collector'?s?\s+edition|bonus\s+track(?:s)?\s*(?:version|edition)?|international\s+version|anniversary(?:\s+edition)?|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+edition)?|standard\s+(?:version|edition)|explicit(?:\s+version)?|clean(?:\s+version)?|remix(?:es)?(?:\s+&\s+alternates?)?|alternates?|alternatives?|live(?:\s+recording(?:s)?)?|instrumentals?|acoustics?|disc\s*\d+|cd\s*\d+|disk\s*\d+)[\)\]]"#,
+            #"\s*-\s*(?:deluxe(?:\s+(?:edition|version|ep))?|expanded(?:\s+edition)?|super\s+deluxe|special\s+edition|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|anniversary\s+edition|bonus\s+tracks?|remix(?:es)?|alternates?|alternatives?|live|instrumentals?|acoustics?|disc\s*\d+|cd\s*\d+|disk\s*\d+)$"#
         ]
         return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
     }()
 
+    nonisolated(unsafe) private static let mergeEditionRegexes: [NSRegularExpression] = {
+        let patterns = [
+            #"\s*[\(\[](?:deluxe(?:\s+(?:edition|version|ep|set|package))?|expanded(?:\s+(?:edition|version))?|super\s+deluxe(?:\s+edition)?|special\s+edition|collector'?s?\s+edition|bonus\s+track(?:s)?\s*(?:version|edition)?|international\s+version|anniversary(?:\s+edition)?|remastered(?:\s+edition)?|standard\s+(?:version|edition)|explicit(?:\s+version)?|clean(?:\s+version)?|disc\s*\d+|cd\s*\d+|disk\s*\d+)[\)\]]"#,
+            #"\s*-\s*(?:deluxe(?:\s+(?:edition|version|ep))?|expanded(?:\s+edition)?|super\s+deluxe|special\s+edition|remastered|anniversary\s+edition|bonus\s+tracks?|disc\s*\d+|cd\s*\d+|disk\s*\d+)$"#
+        ]
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    }()
+
+    /// Strips edition and disc tags for merge matching while keeping Live, Remix, and Instrumental releases separate.
+    nonisolated public static func normalizeAlbumTitleForMerge(_ rawTitle: String) -> String {
+        var title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !title.isEmpty else { return "unknown album" }
+        if !title.contains("(") && !title.contains("[") && !title.contains(" - ") {
+            return title
+        }
+        for regex in mergeEditionRegexes {
+            let range = NSRange(location: 0, length: title.utf16.count)
+            title = regex.stringByReplacingMatches(in: title, options: [], range: range, withTemplate: "")
+        }
+        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleaned.isEmpty ? rawTitle.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+    }
+
     nonisolated(unsafe) private static let cdDiscFolderRegex: NSRegularExpression? = {
-        try? NSRegularExpression(pattern: #"/(?:cd|disc|disk)\s*\d+"#, options: [.caseInsensitive])
+        try? NSRegularExpression(pattern: #"/(?:cd|disc|disk)[\s._-]*\d+(?:\s*of\s*\d+)?(?:\s*[-–—:]\s*[^/]*)?(?=/|$)"#, options: [.caseInsensitive])
     }()
 
     // Normalize album title for clustering (static, high speed)
     nonisolated public static func normalizeAlbumTitleForClustering(_ rawTitle: String) -> String {
-        var title = rawTitle.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var title = rawTitle
+            .precomposedStringWithCanonicalMapping
+            .replacingOccurrences(of: "’", with: "'")
+            .replacingOccurrences(of: "‘", with: "'")
+            .replacingOccurrences(of: "“", with: "\"")
+            .replacingOccurrences(of: "”", with: "\"")
+            .replacingOccurrences(of: "–", with: "-")
+            .replacingOccurrences(of: "—", with: "-")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
         guard !title.isEmpty else { return "unknown album" }
 
         for regex in editionRegexes {
@@ -3136,8 +3232,8 @@ public final class LibraryStore {
             title = regex.stringByReplacingMatches(in: title, options: [], range: range, withTemplate: "")
         }
 
-        let cleaned = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleaned.isEmpty ? rawTitle.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
+        let cleaned = title.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")
+        return cleaned.isEmpty ? rawTitle.precomposedStringWithCanonicalMapping.lowercased().trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
     }
 
     public func normalizeAlbumTitleForClustering(_ rawTitle: String) -> String {
@@ -3212,6 +3308,25 @@ public final class LibraryStore {
         return applyAlbumMergeGroups(albumMergeGroups, to: base, joinedArtists: joinedArtists)
     }
 
+    /// Ranks candidate artwork keys in memory without disk I/O: server artwork keys first, then any non-empty key.
+    nonisolated public static func preferredMergedArtworkKey(among candidates: [String?]) -> String? {
+        var unique: [String] = []
+        for candidate in candidates {
+            guard let raw = candidate?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !raw.isEmpty,
+                  !unique.contains(raw) else { continue }
+            unique.append(raw)
+        }
+        guard !unique.isEmpty else { return nil }
+        return unique.max { artworkKeyPriority($0) < artworkKeyPriority($1) }
+    }
+
+    nonisolated private static func artworkKeyPriority(_ key: String) -> Int {
+        if key.hasPrefix("jf_album_") || key.hasPrefix("jf_track_")
+            || key.hasPrefix("ss_") || key.hasPrefix("px_") { return 2 }
+        return 1
+    }
+
     /// Merges persisted album groups into the built library so resync does not split them again.
     nonisolated public static func applyAlbumMergeGroups(
         _ groups: [AlbumMergeGroup],
@@ -3234,7 +3349,17 @@ public final class LibraryStore {
 
             let primary = byID[group.primaryID] ?? present.max(by: { $0.tracks.count < $1.tracks.count })!
             let primaryID = primary.id
-            let effectiveArtworkKey = group.preferredArtworkKey ?? primary.artworkKey
+
+            let explicitArtworkKey: String? = {
+                guard let key = group.preferredArtworkKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !key.isEmpty else { return nil }
+                return key
+            }()
+            let candidateKeys: [String?] = [primary.artworkKey]
+                + present.map(\.artworkKey)
+                + group.availableArtworkKeys
+                + present.flatMap { $0.tracks.map(\.artworkKey) }
+            let effectiveArtworkKey = explicitArtworkKey ?? preferredMergedArtworkKey(among: candidateKeys)
 
             let yearForArtwork: Int? = {
                 if let key = effectiveArtworkKey {
@@ -3247,19 +3372,27 @@ public final class LibraryStore {
                 }
                 return nil
             }()
-            let effectiveYear = group.preferredYear ?? yearForArtwork ?? primary.year
+            let fallbackYear = (primary.year.flatMap { $0 > 0 ? $0 : nil })
+                ?? present.compactMap { ($0.resolvedYear ?? $0.year).flatMap { $0 > 0 ? $0 : nil } }.first
+                ?? (primary.tracks + present.flatMap(\.tracks)).compactMap(\.year).first(where: { $0 > 0 })
+            let effectiveYear = group.preferredYear ?? yearForArtwork ?? fallbackYear
 
-            var allTracks = primary.tracks.map { track in
-                var t = effectiveArtworkKey != nil ? track.withArtworkKey(effectiveArtworkKey) : track
-                if let y = effectiveYear, y > 0 { t = t.withYear(y) }
-                return t
+            func patchedTrack(_ track: Track) -> Track {
+                var updated = track
+                if let art = effectiveArtworkKey, !art.isEmpty {
+                    updated = updated.withArtworkKey(art)
+                }
+                if let y = effectiveYear, y > 0 {
+                    updated = updated.withYear(y)
+                }
+                return updated
             }
+
+            var allTracks = primary.tracks.map(patchedTrack)
             var seen = Set(allTracks.map(\.id))
             for album in present where album.id != primaryID {
                 for track in album.tracks where seen.insert(track.id).inserted {
-                    var t = effectiveArtworkKey != nil ? track.withArtworkKey(effectiveArtworkKey) : track
-                    if let y = effectiveYear, y > 0 { t = t.withYear(y) }
-                    allTracks.append(t)
+                    allTracks.append(patchedTrack(track))
                 }
                 absorbedToPrimary[album.id] = primaryID
                 byID.removeValue(forKey: album.id)
@@ -3327,6 +3460,125 @@ public final class LibraryStore {
         )
     }
 
+    nonisolated private struct LocalTrackMatchSig {
+        let baseTitle: String
+        let isAlternate: Bool
+        let duration: TimeInterval
+        let artists: Set<String>
+
+        init(_ track: Track, customSeparators: [String]) {
+            self.baseTitle = FuzzyMatcher.normalize(ArtistParser.parseTitleFeaturedCredit(track.title).baseTitle)
+            self.isAlternate = DiscographyClassifier.isAlternateTrack(track)
+            self.duration = track.duration
+            let parsed = ArtistParser.parseArtists(from: track.artist, customSeparators: customSeparators)
+                .filter { !ArtistParser.isGenericArtistName($0) }
+                .map { ArtistParser.canonicalArtistKey($0) }
+                .filter { !$0.isEmpty }
+            self.artists = Set(parsed)
+        }
+
+        func matches(_ other: LocalTrackMatchSig) -> Bool {
+            guard !baseTitle.isEmpty, baseTitle == other.baseTitle else { return false }
+            guard isAlternate == other.isAlternate else { return false }
+            if duration > 0 && other.duration > 0 && abs(duration - other.duration) > 5.0 { return false }
+            if !artists.isEmpty && !other.artists.isEmpty && artists.isDisjoint(with: other.artists) { return false }
+            return true
+        }
+    }
+
+    /// Suppresses local duplicate albums and Singles/EPs whose tracks are already covered by a fuller album from the same artist.
+    nonisolated private static func hideLocalDuplicateAlbums(
+        _ albums: [Album],
+        customSeparators: [String]
+    ) -> (keptAlbums: [Album], suppressedTrackIDs: Set<UUID>) {
+        guard albums.count > 1 else { return (albums, []) }
+
+        nonisolated struct Entry {
+            let index: Int
+            let album: Album
+            let artistKeys: Set<String>
+            let normTitle: String
+            let mergeTitle: String
+            let trackSigs: [LocalTrackMatchSig]
+            let rank: (Int, Int, Int, Int)
+        }
+
+        let entries: [Entry] = albums.enumerated().map { idx, album in
+            let artists = ArtistParser.parseArtists(from: album.artist, customSeparators: customSeparators)
+                .filter { !ArtistParser.isGenericArtistName($0) }
+                .map { ArtistParser.canonicalArtistKey($0) }
+                .filter { !$0.isEmpty }
+            let trackCount = max(1, album.tracks.count)
+            let avgBitrate = Int(album.tracks.reduce(0.0) { $0 + ($1.fileInfo?.bitRate ?? 0) } / Double(trackCount))
+            let hasArt = (album.artworkKey?.isEmpty == false) ? 1 : 0
+            let hasYear = ((album.resolvedYear ?? album.year ?? 0) > 0) ? 1 : 0
+            return Entry(
+                index: idx,
+                album: album,
+                artistKeys: Set(artists),
+                normTitle: normalizeAlbumTitleForClustering(album.title),
+                mergeTitle: normalizeAlbumTitleForMerge(album.title),
+                trackSigs: album.tracks.map { LocalTrackMatchSig($0, customSeparators: customSeparators) },
+                rank: (album.tracks.count, hasArt, hasYear, avgBitrate)
+            )
+        }
+
+        let ordered = entries.sorted { lhs, rhs in
+            if lhs.rank != rhs.rank { return lhs.rank > rhs.rank }
+            return lhs.index < rhs.index
+        }
+
+        var keptIndices = Set<Int>()
+        var keptByArtist: [String: [Entry]] = [:]
+        var suppressedTrackIDs = Set<UUID>()
+
+        for cand in ordered {
+            guard !cand.trackSigs.isEmpty, !cand.artistKeys.isEmpty else {
+                keptIndices.insert(cand.index)
+                continue
+            }
+
+            var seenMain = Set<Int>()
+            var isDuplicate = false
+
+            for artistKey in cand.artistKeys {
+                guard let candidates = keptByArtist[artistKey] else { continue }
+                for main in candidates where seenMain.insert(main.index).inserted {
+                    guard main.album.tracks.count >= cand.album.tracks.count else { continue }
+                    let sameAlbum = (!cand.normTitle.isEmpty && main.normTitle == cand.normTitle)
+                        || (!cand.mergeTitle.isEmpty && main.mergeTitle == cand.mergeTitle)
+                    // Require matching album titles when suppressing full albums (7+ tracks) or same-size singles.
+                    if (cand.album.tracks.count >= 7 || main.album.tracks.count == 1) && !sameAlbum { continue }
+                    if main.album.tracks.count == cand.album.tracks.count && !sameAlbum { continue }
+
+                    let allCovered = cand.trackSigs.allSatisfy { ct in
+                        main.trackSigs.contains { mt in ct.matches(mt) }
+                    }
+                    if allCovered {
+                        isDuplicate = true
+                        break
+                    }
+                }
+                if isDuplicate { break }
+            }
+
+            if isDuplicate {
+                for track in cand.album.tracks {
+                    suppressedTrackIDs.insert(track.id)
+                }
+            } else {
+                keptIndices.insert(cand.index)
+                for artistKey in cand.artistKeys {
+                    keptByArtist[artistKey, default: []].append(cand)
+                }
+            }
+        }
+
+        guard !suppressedTrackIDs.isEmpty else { return (albums, []) }
+        let keptAlbums = albums.enumerated().compactMap { keptIndices.contains($0.offset) ? $0.element : nil }
+        return (keptAlbums, suppressedTrackIDs)
+    }
+
     /// Local-library clustering (METADATA / FOLDER modes). Only receives local tracks.
     nonisolated private static func buildLocalAlbumsAndArtists(
         tracks: [Track],
@@ -3341,62 +3593,65 @@ public final class LibraryStore {
         let trackIndexByID: [UUID: Int] = Dictionary(workingTracks.enumerated().map { ($0.element.id, $0.offset) }, uniquingKeysWith: { first, _ in first })
         var tracksModified = false
 
-        // 1. Initial grouping strictly by Album
+        // 1. Initial grouping strictly by Album (plus folder-grouped clustering for "Unknown Album" tracks)
         var albumTitleBuckets: [String: [TrackClusterItem]] = [:]
-        var standaloneSingleTracks: [Track] = []
+        var unknownAlbumFolderBuckets: [String: [TrackClusterItem]] = [:]
+
+        func makeClusterItem(for track: Track, cleanFolder: String) -> TrackClusterItem {
+            let parsedArtists = ArtistParser.parseArtists(from: track.artist, customSeparators: customSeparators)
+                .map { ArtistParser.canonicalArtistKey($0) }
+                .filter { !$0.isEmpty }
+            let canonAlbArt = track.albumArtist.flatMap { raw -> String? in
+                let k = ArtistParser.canonicalArtistKey(raw)
+                return k.isEmpty ? nil : k
+            }
+            return TrackClusterItem(
+                track: track,
+                canonicalArtists: Set(parsedArtists),
+                canonicalAlbumArtist: canonAlbArt,
+                cleanFolder: cleanFolder,
+                artworkKey: track.artworkKey
+            )
+        }
 
         for track in tracks {
             // FOLDER mode groups by the album directory
             if scanMethod == .folderHierarchy, let relPath = track.relativePath {
                 let parsed = FolderPathMetadataParser.parse(relativePath: relPath)
                 let folderKey = (track.folderID?.uuidString ?? "") + "_" + parsed.albumDirectory
-                let item = TrackClusterItem(
-                    track: track,
-                    canonicalArtists: Set(ArtistParser.parseArtists(from: track.artist, customSeparators: customSeparators).map { ArtistParser.canonicalArtistKey($0) }),
-                    canonicalAlbumArtist: track.albumArtist.flatMap { ArtistParser.canonicalArtistKey($0) },
-                    cleanFolder: folderKey,
-                    artworkKey: track.artworkKey
-                )
-                albumTitleBuckets[folderKey, default: []].append(item)
+                albumTitleBuckets[folderKey, default: []].append(makeClusterItem(for: track, cleanFolder: folderKey))
                 continue
             }
 
             let trimmedAlbum = track.album.trimmingCharacters(in: .whitespacesAndNewlines)
+            let cleanFolder = cleanFolderForTrack(url: track.url)
 
             if trimmedAlbum.isEmpty || trimmedAlbum.lowercased() == "unknown album" || trimmedAlbum.lowercased() == "unknown" {
-                standaloneSingleTracks.append(track)
+                let unknownKey = cleanFolder.isEmpty ? "__no_folder__" : cleanFolder
+                unknownAlbumFolderBuckets[unknownKey, default: []].append(makeClusterItem(for: track, cleanFolder: cleanFolder))
                 continue
             }
 
             let baseNormAlbum = normalizeAlbumTitleForClustering(trimmedAlbum)
-            let cleanFolder = cleanFolderForTrack(url: track.url)
-            let item = TrackClusterItem(
-                track: track,
-                canonicalArtists: Set(ArtistParser.parseArtists(from: track.artist, customSeparators: customSeparators).map { ArtistParser.canonicalArtistKey($0) }),
-                canonicalAlbumArtist: track.albumArtist.flatMap { ArtistParser.canonicalArtistKey($0) },
-                cleanFolder: cleanFolder,
-                artworkKey: track.artworkKey
-            )
-            albumTitleBuckets[baseNormAlbum, default: []].append(item)
+            albumTitleBuckets[baseNormAlbum, default: []].append(makeClusterItem(for: track, cleanFolder: cleanFolder))
         }
 
         let tBuild = Date()
         var rawAlbumClusters: [[Track]] = []
 
-        // Process each album title bucket: merge tracks into unified albums
-        for (_, itemsInBucket) in albumTitleBuckets {
+        func clusterBucket(_ itemsInBucket: [TrackClusterItem], matchFolder: Bool) {
             var subClusters: [[TrackClusterItem]] = []
 
             for item in itemsInBucket {
                 var mergedIndices: [Int] = []
                 for (idx, cluster) in subClusters.enumerated() {
                     let isRelated = cluster.contains { other in
-                        // 1. Same directory/folder
-                        if !item.cleanFolder.isEmpty && item.cleanFolder == other.cleanFolder {
+                        // 1. Same directory/folder (for named albums)
+                        if matchFolder && !item.cleanFolder.isEmpty && item.cleanFolder == other.cleanFolder {
                             return true
                         }
-                        // 2. Shared artwork key
-                        if let art = item.artworkKey, !art.isEmpty, let otherArt = other.artworkKey, !otherArt.isEmpty, art == otherArt {
+                        // 2. Shared artwork key (for named albums)
+                        if matchFolder, let art = item.artworkKey, !art.isEmpty, let otherArt = other.artworkKey, !otherArt.isEmpty, art == otherArt {
                             return true
                         }
                         // 3. Shared album artist
@@ -3405,6 +3660,13 @@ public final class LibraryStore {
                         }
                         // 4. Overlapping artists
                         if !item.canonicalArtists.isDisjoint(with: other.canonicalArtists) {
+                            return true
+                        }
+                        // 5. Cross-match albumArtist <-> track artist
+                        if let albArt = item.canonicalAlbumArtist, !albArt.isEmpty, other.canonicalArtists.contains(albArt) {
+                            return true
+                        }
+                        if let otherAlb = other.canonicalAlbumArtist, !otherAlb.isEmpty, item.canonicalArtists.contains(otherAlb) {
                             return true
                         }
                         return false
@@ -3429,26 +3691,22 @@ public final class LibraryStore {
             rawAlbumClusters.append(contentsOf: subClusters.map { $0.map { $0.track } })
         }
 
+        // Process named album title buckets and folder-grouped "Unknown Album" buckets
+        for (_, itemsInBucket) in albumTitleBuckets {
+            clusterBucket(itemsInBucket, matchFolder: true)
+        }
+        for (_, itemsInBucket) in unknownAlbumFolderBuckets {
+            clusterBucket(itemsInBucket, matchFolder: false)
+        }
+
         AppLogger.library.debug("REBUILD TIMING: album clustering \(String(format: "%.2f", Date().timeIntervalSince(tBuild)))s")
         var newAlbums: [Album] = []
-        newAlbums.reserveCapacity(rawAlbumClusters.count + standaloneSingleTracks.count)
+        newAlbums.reserveCapacity(rawAlbumClusters.count)
 
-        for singleTrack in standaloneSingleTracks {
-            let album = Album(
-                title: singleTrack.album.isEmpty ? "Unknown Album" : singleTrack.album,
-                artist: singleTrack.artist.isEmpty ? "Unknown Artist" : singleTrack.artist,
-                year: singleTrack.year,
-                artworkKey: singleTrack.artworkKey,
-                tracks: [singleTrack]
-            )
-            newAlbums.append(album)
-        }
+        let compilationAlbumArtistTokens: Set<String> = ["various artists", "various artist", "various", "va", "v.a.", "v/a"]
 
         for groupTracks in rawAlbumClusters {
             guard let first = groupTracks.first else { continue }
-
-            let baseAlbumTitle = first.album.isEmpty ? "Unknown Album" : first.album.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
-            let albumTitle = baseAlbumTitle
 
             var seenTrackIDs = Set<UUID>()
             var uniqueClusterTracks: [Track] = []
@@ -3459,15 +3717,67 @@ public final class LibraryStore {
                 }
             }
 
-            // Smart Display Artist determination
-            let explicitAlbumArtist = groupTracks.compactMap { $0.albumArtist?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines) }.first { !$0.isEmpty && !MetadataSanitizer.isUnknownArtist($0) && $0.lowercased() != "various artists" && $0.lowercased() != "various" }
-            let resolvedArtists = ArtistParser.resolveAlbumArtists(
-                for: uniqueClusterTracks,
-                explicitAlbumArtist: explicitAlbumArtist,
-                joinedArtists: joinedArtists,
-                customSeparators: customSeparators
-            )
-            let displayArtist = ArtistParser.formatDisplayArtist(resolvedArtists)
+            // Deterministic majority album title (ignoring empty / "Unknown Album")
+            var albumTitleCounts: [String: Int] = [:]
+            for t in uniqueClusterTracks {
+                let trimmed = t.album.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines)
+                let lower = trimmed.lowercased()
+                if !trimmed.isEmpty && lower != "unknown album" && lower != "unknown" {
+                    albumTitleCounts[trimmed, default: 0] += 1
+                }
+            }
+            let albumTitle: String = albumTitleCounts.max { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value < rhs.value }
+                if lhs.key.count != rhs.key.count { return lhs.key.count > rhs.key.count }
+                return lhs.key.localizedCaseInsensitiveCompare(rhs.key) == .orderedDescending
+            }?.key ?? "Unknown Album"
+
+            // Smart Display Artist determination: deterministic majority non-generic albumArtist, or explicit compilation
+            var explicitAlbumArtistCounts: [String: Int] = [:]
+            var hasExplicitCompilationTag = false
+            for t in uniqueClusterTracks {
+                guard let rawAA = t.albumArtist?.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines), !rawAA.isEmpty else { continue }
+                let lowerAA = rawAA.lowercased()
+                if compilationAlbumArtistTokens.contains(lowerAA) {
+                    hasExplicitCompilationTag = true
+                    continue
+                }
+                if !MetadataSanitizer.isUnknownArtist(rawAA) && !ArtistParser.isGenericArtistName(rawAA) {
+                    explicitAlbumArtistCounts[rawAA, default: 0] += 1
+                }
+            }
+            let explicitAlbumArtist: String? = explicitAlbumArtistCounts.max { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value < rhs.value }
+                return ArtistParser.preferredArtistDisplayName(lhs.key, rhs.key) != lhs.key
+            }?.key
+
+            let displayArtist: String
+            if explicitAlbumArtist == nil && hasExplicitCompilationTag {
+                let distinctPrimaryArtists = Set(uniqueClusterTracks.compactMap { t -> String? in
+                    let firstArt = ArtistParser.parseArtists(from: t.artist, customSeparators: customSeparators).first ?? t.artist
+                    let k = ArtistParser.canonicalArtistKey(firstArt)
+                    return k.isEmpty || ArtistParser.isGenericArtistName(firstArt) ? nil : k
+                })
+                if distinctPrimaryArtists.count >= 2 {
+                    displayArtist = "Various Artists"
+                } else {
+                    let resolvedArtists = ArtistParser.resolveAlbumArtists(
+                        for: uniqueClusterTracks,
+                        explicitAlbumArtist: nil,
+                        joinedArtists: joinedArtists,
+                        customSeparators: customSeparators
+                    )
+                    displayArtist = ArtistParser.formatDisplayArtist(resolvedArtists)
+                }
+            } else {
+                let resolvedArtists = ArtistParser.resolveAlbumArtists(
+                    for: uniqueClusterTracks,
+                    explicitAlbumArtist: explicitAlbumArtist,
+                    joinedArtists: joinedArtists,
+                    customSeparators: customSeparators
+                )
+                displayArtist = ArtistParser.formatDisplayArtist(resolvedArtists)
+            }
 
             // Propagate artwork consensus across album tracks
             let albumArtworkKey = Album.computeConsensusArtworkKey(
@@ -3534,11 +3844,19 @@ public final class LibraryStore {
                 return nil
             }()
 
+            var genreCounts: [String: Int] = [:]
+            for t in uniqueClusterTracks {
+                if let g = t.genre?.trimmingCharacters(in: .whitespacesAndNewlines), !g.isEmpty {
+                    genreCounts[g, default: 0] += 1
+                }
+            }
+            let consensusGenre = genreCounts.max { $0.value < $1.value }?.key ?? first.genre
+
             let album = Album(
                 title: albumTitle,
                 artist: displayArtist.isEmpty ? "Unknown Artist" : displayArtist,
                 year: consensusYear,
-                genre: first.genre,
+                genre: consensusGenre,
                 artworkKey: albumArtworkKey,
                 tracks: sortedAlbumTracks,
                 groupKey: groupKey
@@ -3546,12 +3864,32 @@ public final class LibraryStore {
             newAlbums.append(album)
         }
 
-        // Deduplicate album IDs
+        // Merge colliding album IDs instead of dropping tracks
         var uniqueAlbums: [Album] = []
-        var seenAlbumIDs = Set<String>()
+        var albumIndexByID: [String: Int] = [:]
         uniqueAlbums.reserveCapacity(newAlbums.count)
         for album in newAlbums {
-            if seenAlbumIDs.insert(album.id).inserted {
+            if let existingIdx = albumIndexByID[album.id] {
+                let existing = uniqueAlbums[existingIdx]
+                var mergedTracks = existing.tracks
+                var seenIDs = Set(mergedTracks.map(\.id))
+                for track in album.tracks where seenIDs.insert(track.id).inserted {
+                    mergedTracks.append(track)
+                }
+                uniqueAlbums[existingIdx] = Album(
+                    title: existing.title,
+                    artist: existing.artist,
+                    year: existing.year ?? album.year,
+                    genre: existing.genre ?? album.genre,
+                    artworkKey: existing.artworkKey ?? album.artworkKey,
+                    tracks: mergedTracks,
+                    groupKey: existing.groupKey,
+                    albumArtistKeys: existing.albumArtistKeys ?? album.albumArtistKeys,
+                    featuredArtistKeys: existing.featuredArtistKeys ?? album.featuredArtistKeys,
+                    sortName: existing.sortName ?? album.sortName
+                )
+            } else {
+                albumIndexByID[album.id] = uniqueAlbums.count
                 uniqueAlbums.append(album)
             }
         }
@@ -3593,7 +3931,8 @@ public final class LibraryStore {
             }
         }
 
-        let sortedAlbums = uniqueAlbums.sorted {
+        let deduplicated = Self.hideLocalDuplicateAlbums(uniqueAlbums, customSeparators: customSeparators)
+        let sortedAlbums = deduplicated.keptAlbums.sorted {
             $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
         }
 
@@ -3606,6 +3945,7 @@ public final class LibraryStore {
                 trackIDToAlbumsMap[track.id, default: []].append(album)
             }
         }
+        let suppressedDuplicateTrackIDs = deduplicated.suppressedTrackIDs.filter { trackIDToAlbumsMap[$0] == nil }
 
         // 3. Multi-Artist & Title Feature Extraction
         var verifiedArtistNames: [String: String] = [:]
@@ -3630,7 +3970,7 @@ public final class LibraryStore {
 
         var artistTracksMap: [String: (variantCounts: [String: Int], tracks: [Track], seenTrackIDs: Set<UUID>)] = [:]
 
-        for track in workingTracks {
+        for track in workingTracks where !suppressedDuplicateTrackIDs.contains(track.id) {
             let trackRawArtist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
             let trackCanonical = ArtistParser.canonicalArtistKey(trackRawArtist)
             let albumRawArtist = track.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -3769,6 +4109,7 @@ public final class LibraryStore {
         }
 
         let tracksToBuild = self.tracks
+        let startTracksGeneration = self.tracksMutationGeneration
         let verifiedGoodDiffs = self.verifiedGoodDiffs
         let downloadedMetadataCache = self.downloadedMetadataCache
         let settingsSnapshot = self.settings
@@ -3808,6 +4149,14 @@ public final class LibraryStore {
 
             guard let self else { return }
             self.rebuildTask = nil
+
+            if self.tracksMutationGeneration != startTracksGeneration {
+                // `self.tracks` was mutated while this rebuild ran (e.g. hiding duplicates or syncing);
+                // discard stale results so removed/hidden tracks are never restored.
+                self.pendingRebuild = false
+                self.rebuildAlbumsAndArtists()
+                return
+            }
 
             let previousAlbumsByID = self.albumsByID
             self.tracks = res.tracks
@@ -4275,7 +4624,7 @@ public final class LibraryStore {
     public func recalculateDuplicates() async {
         // Evaluate only local non-excluded tracks (online server sources are strictly excluded)
         let localTracks = tracks.filter { !$0.isJellyfinItem && $0.metadataSource != .server && !isTrackExcludedFromTagEnrichment($0) }
-        let groups = await DuplicateDetectionService.shared.analyzeDuplicates(in: localTracks)
+        let groups = await DuplicateDetectionService.shared.analyzeDuplicates(in: localTracks, customSeparators: settings.customArtistSeparators)
         self.duplicateGroups = groups
         saveDuplicates()
     }
@@ -4634,6 +4983,8 @@ public final class LibraryStore {
             artist: finalArtist,
             album: finalAlbum,
             albumArtist: onlineMetadata.albumArtist ?? existingTrack.albumArtist,
+            composer: existingTrack.composer,
+            performer: existingTrack.performer,
             genre: finalGenre,
             year: finalYear,
             trackNumber: finalTrackNumber,
@@ -4641,12 +4992,22 @@ public final class LibraryStore {
             deluxeTrackNumber: finalDeluxeTrackNumber,
             totalTracks: finalTotalTracks,
             discNumber: finalDiscNumber,
+            discTotal: existingTrack.discTotal,
             duration: existingTrack.duration,
             url: existingTrack.url,
             artworkKey: finalArtworkKey,
             dateAdded: existingTrack.dateAdded,
             fileInfo: existingTrack.fileInfo,
-            lyrics: existingTrack.lyrics
+            lyrics: existingTrack.lyrics,
+            isAlternate: existingTrack.isAlternate,
+            folderID: existingTrack.folderID,
+            relativePath: existingTrack.relativePath,
+            metadataSource: existingTrack.metadataSource,
+            tagSnapshot: existingTrack.tagSnapshot,
+            jellyfinItemId: existingTrack.jellyfinItemId,
+            jellyfinAlbumId: existingTrack.jellyfinAlbumId,
+            serverCoverArtId: existingTrack.serverCoverArtId,
+            serverCredits: existingTrack.serverCredits
         )
 
         tracks[index] = updatedTrack
@@ -4751,6 +5112,8 @@ public final class LibraryStore {
             artist: finalArtist,
             album: finalAlbum,
             albumArtist: finalAlbumArtist,
+            composer: existingTrack.composer,
+            performer: existingTrack.performer,
             genre: finalGenre,
             year: finalYear,
             trackNumber: finalTrackNumber,
@@ -4758,12 +5121,22 @@ public final class LibraryStore {
             deluxeTrackNumber: existingTrack.deluxeTrackNumber,
             totalTracks: finalTotalTracks,
             discNumber: finalDiscNumber,
+            discTotal: existingTrack.discTotal,
             duration: existingTrack.duration,
             url: existingTrack.url,
             artworkKey: finalArtworkKey,
             dateAdded: existingTrack.dateAdded,
             fileInfo: existingTrack.fileInfo,
-            lyrics: existingTrack.lyrics
+            lyrics: existingTrack.lyrics,
+            isAlternate: existingTrack.isAlternate,
+            folderID: existingTrack.folderID,
+            relativePath: existingTrack.relativePath,
+            metadataSource: existingTrack.metadataSource,
+            tagSnapshot: existingTrack.tagSnapshot,
+            jellyfinItemId: existingTrack.jellyfinItemId,
+            jellyfinAlbumId: existingTrack.jellyfinAlbumId,
+            serverCoverArtId: existingTrack.serverCoverArtId,
+            serverCredits: existingTrack.serverCredits
         )
 
         tracks[index] = updatedTrack
@@ -6266,7 +6639,8 @@ public final class LibraryStore {
 
     // MARK: - Album Merges
 
-    /// Other albums that share punctuation-preserving artist+title with `album` or matching normalized title with compatible artists (excludes self / already-merged members).
+    /// Other albums that share punctuation-preserving artist+title with `album` or matching edition-normalized title
+    /// within the same release section and compatible album artists (excludes self / already-merged members).
     public func mergeCandidates(for album: Album) -> [Album] {
         var candidates: [Album] = []
         var seenIDs = Set<String>()
@@ -6277,24 +6651,31 @@ public final class LibraryStore {
             candidates.append(sibling)
         }
 
-        // 2. Normalized title and artist compatibility match across active albums
-        let normTitle = normalizeAlbumTitleForClustering(album.title)
+        // 2. Edition-normalized title and artist compatibility match across active albums
+        let normTitle = Self.normalizeAlbumTitleForMerge(album.title)
         if !normTitle.isEmpty && normTitle != "unknown album" {
             let albumCanonical = ArtistParser.canonicalArtistKey(album.artist)
+            let isUnknown = MetadataSanitizer.isUnknownArtist(album.artist)
             let albumParsedArtists = ArtistParser.parseArtists(from: album.artist)
+                .filter { !MetadataSanitizer.isUnknownArtist($0) && $0.lowercased() != "various artists" }
             let albumFirstArtist = albumParsedArtists.first.map { ArtistParser.canonicalArtistKey($0) }
             let albumArtistSet = Set(albumParsedArtists.map { ArtistParser.canonicalArtistKey($0) })
-            let albumTrackAlbumArtists = Set(album.tracks.compactMap { $0.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.map { ArtistParser.canonicalArtistKey($0) })
+            let albumTrackAlbumArtists = Set(
+                album.tracks.compactMap { $0.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                    .filter { !$0.isEmpty && !MetadataSanitizer.isUnknownArtist($0) && $0.lowercased() != "various artists" }
+                    .map { ArtistParser.canonicalArtistKey($0) }
+            )
 
             for other in albums where !seenIDs.contains(other.id) {
-                let otherNormTitle = normalizeAlbumTitleForClustering(other.title)
-                guard otherNormTitle == normTitle else { continue }
+                guard Self.normalizeAlbumTitleForMerge(other.title) == normTitle else { continue }
+                guard !isUnknown, !MetadataSanitizer.isUnknownArtist(other.artist) else { continue }
 
                 let otherCanonical = ArtistParser.canonicalArtistKey(other.artist)
-                var isMatch = (albumCanonical == otherCanonical)
+                var isMatch = !albumCanonical.isEmpty && (albumCanonical == otherCanonical)
 
                 if !isMatch {
                     let otherParsedArtists = ArtistParser.parseArtists(from: other.artist)
+                        .filter { !MetadataSanitizer.isUnknownArtist($0) && $0.lowercased() != "various artists" }
                     let otherFirstArtist = otherParsedArtists.first.map { ArtistParser.canonicalArtistKey($0) }
                     let otherArtistSet = Set(otherParsedArtists.map { ArtistParser.canonicalArtistKey($0) })
 
@@ -6307,13 +6688,13 @@ public final class LibraryStore {
                             (!otherArtistSet.isEmpty && albumArtistSet.isSuperset(of: otherArtistSet)) {
                         isMatch = true
                     }
-                    // Overlapping canonical artists
-                    else if !albumArtistSet.isDisjoint(with: otherArtistSet) {
-                        isMatch = true
-                    }
                     // Explicit track album-artist match
                     else if !albumTrackAlbumArtists.isEmpty {
-                        let otherTrackAlbumArtists = Set(other.tracks.compactMap { $0.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }.map { ArtistParser.canonicalArtistKey($0) })
+                        let otherTrackAlbumArtists = Set(
+                            other.tracks.compactMap { $0.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines) }
+                                .filter { !$0.isEmpty && !MetadataSanitizer.isUnknownArtist($0) && $0.lowercased() != "various artists" }
+                                .map { ArtistParser.canonicalArtistKey($0) }
+                        )
                         if !albumTrackAlbumArtists.isDisjoint(with: otherTrackAlbumArtists) {
                             isMatch = true
                         }
@@ -6384,19 +6765,22 @@ public final class LibraryStore {
         }
         var memberIDs = Set(others + [primary.id])
 
-        // Collect releases (albumID, artworkKey, year) and artworks: primary album is first
+        // Collect releases (albumID, artworkKey, year) and artworks
         var releases: [MergedAlbumRelease] = []
         var artworkKeys: [String] = []
 
-        releases.append(MergedAlbumRelease(albumID: primary.id, artworkKey: primary.artworkKey, year: primary.year))
-        if let primaryArt = primary.artworkKey, !primaryArt.isEmpty {
+        let primaryReleaseArt = Self.preferredMergedArtworkKey(among: [primary.artworkKey] + primary.tracks.map(\.artworkKey))
+        releases.append(MergedAlbumRelease(albumID: primary.id, artworkKey: primaryReleaseArt, year: primary.year))
+        if let primaryArt = primaryReleaseArt, !primaryArt.isEmpty {
             artworkKeys.append(primaryArt)
         }
 
         for otherID in others {
             if let otherAlbum = albumsByID[otherID] ?? albums.first(where: { $0.id == otherID }) {
-                releases.append(MergedAlbumRelease(albumID: otherAlbum.id, artworkKey: otherAlbum.artworkKey, year: otherAlbum.year))
-                if let art = otherAlbum.artworkKey, !art.isEmpty, !artworkKeys.contains(art) {
+                let otherTrackArts = otherAlbum.tracks.map(\.artworkKey)
+                let otherArt = Self.preferredMergedArtworkKey(among: [otherAlbum.artworkKey] + otherTrackArts)
+                releases.append(MergedAlbumRelease(albumID: otherAlbum.id, artworkKey: otherArt, year: otherAlbum.year))
+                if let art = otherArt, !art.isEmpty, !artworkKeys.contains(art) {
                     artworkKeys.append(art)
                 }
             }
@@ -6404,6 +6788,8 @@ public final class LibraryStore {
 
         // Fold any existing groups that touch these ids into the new primary group.
         var remaining: [AlbumMergeGroup] = []
+        var preservedPreferredYear: Int? = nil
+        var preservedPreferredArtworkKey: String? = nil
         for group in settings.albumMergeGroups {
             let overlap = memberIDs.intersection(Set(group.memberIDs + [group.primaryID]))
             if overlap.isEmpty {
@@ -6411,6 +6797,12 @@ public final class LibraryStore {
             } else {
                 memberIDs.formUnion(group.memberIDs)
                 memberIDs.insert(group.primaryID)
+                if preservedPreferredYear == nil, let py = group.preferredYear {
+                    preservedPreferredYear = py
+                }
+                if preservedPreferredArtworkKey == nil, let pk = group.preferredArtworkKey, !pk.isEmpty {
+                    preservedPreferredArtworkKey = pk
+                }
                 for key in group.availableArtworkKeys where !artworkKeys.contains(key) {
                     artworkKeys.append(key)
                 }
@@ -6419,12 +6811,13 @@ public final class LibraryStore {
                 }
             }
         }
+        // Only lock preferredArtworkKey if a previously pinned working key exists; otherwise applyAlbumMergeGroups resolves dynamically.
         let group = AlbumMergeGroup(
             primaryID: primary.id,
             memberIDs: Array(memberIDs),
-            preferredArtworkKey: primary.artworkKey,
+            preferredArtworkKey: preservedPreferredArtworkKey,
             availableArtworkKeys: artworkKeys,
-            preferredYear: nil,
+            preferredYear: preservedPreferredYear,
             memberReleases: releases
         )
         remaining.append(group)
@@ -6435,6 +6828,10 @@ public final class LibraryStore {
         saveSettings()
         // Instant UI: apply merges in-place
         applyPersistedAlbumMergesLocally()
+        if settings.hideServerAlbumDuplicates,
+           let merged = albums.first(where: { $0.id == primary.id }) {
+            hideVisibleServerDuplicateTracks(among: merged.tracks, normalizeEditionTitles: true)
+        }
         saveLibrary()
     }
 
@@ -6447,6 +6844,41 @@ public final class LibraryStore {
     public func isMergedAlbum(_ album: Album) -> Bool {
         settings.albumMergeGroups.contains { group in
             (group.primaryID == album.id || group.memberIDs.contains(album.id)) && group.memberIDs.count > 1
+        }
+    }
+
+    /// Reconstructs the merged member albums (excluding primary) for display in the unmerge sheet.
+    public func mergedMemberAlbums(for album: Album) -> [Album] {
+        guard let group = settings.albumMergeGroups.first(where: {
+            ($0.primaryID == album.id || $0.memberIDs.contains(album.id)) && $0.memberIDs.count > 1
+        }) else { return [] }
+        let otherIDs = group.memberIDs.filter { $0 != group.primaryID }
+        guard !otherIDs.isEmpty else { return [] }
+
+        let rebuilt = Self.buildAlbumsAndArtists(
+            tracks: album.tracks,
+            joinedArtists: settings.joinedArtists,
+            manualCollaborativeAlbumIDs: settings.manualCollaborativeAlbumIDs,
+            originalAlbumArtistsByTrackID: settings.originalAlbumArtistsByTrackID,
+            verifiedGoodDiffs: verifiedGoodDiffs,
+            downloadedMetadataCache: downloadedMetadataCache,
+            scanMethod: settings.libraryScanMethod,
+            serverSourceOrder: settings.serverSources.map(\.id),
+            albumMergeGroups: []
+        )
+        let byID = Dictionary(rebuilt.albums.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return otherIDs.map { memberID in
+            if let exact = byID[memberID] { return exact }
+            let release = group.memberReleases.first(where: { $0.albumID == memberID })
+            return Album(
+                title: album.title,
+                artist: album.artist,
+                year: release?.year ?? album.year,
+                genre: album.genre,
+                artworkKey: release?.artworkKey ?? album.artworkKey,
+                tracks: [],
+                groupKey: memberID
+            )
         }
     }
 
@@ -6547,6 +6979,10 @@ public final class LibraryStore {
         saveSettings()
         applyPersistedAlbumMergesLocally()
         saveLibrary()
+        if let current = AudioPlayerService.shared?.currentTrack,
+           albumArtworkKeyByTrackID[current.id] == key || album.tracks.contains(where: { $0.id == current.id }) {
+            AudioPlayerService.shared?.refreshNowPlayingArtwork()
+        }
     }
 
     /// Unmerges a specific member album from a merged album group.
@@ -6858,8 +7294,8 @@ public final class LibraryStore {
             .map { "\($0.primaryID):\($0.memberIDs.sorted().joined(separator: ","))" }
             .sorted()
             .joined(separator: ";")
-        // v4: user album merges persist across rebuild/resync.
-        let input = "v4_\(joinedPart)_\(colPart)_\(methodPart)_\(mergePart)"
+        // v7: split multi-artist server album-artist credits so collaborative albums appear in both artists' Albums.
+        let input = "v7_\(joinedPart)_\(colPart)_\(methodPart)_\(mergePart)"
         let digest = SHA256.hash(data: Data(input.utf8))
         return digest.compactMap { String(format: "%02x", $0) }.joined()
     }
@@ -7046,14 +7482,69 @@ public final class LibraryStore {
         settings.hideServerAlbumDuplicates = enabled
         if !enabled {
             settings.hideServerDuplicateExemptAlbumIDs = []
+            settings.hideServerDuplicateExemptTrackIDs = []
             clearAutomaticHiddenDuplicates(restoreTracks: true)
         }
         saveSettings()
     }
 
-    /// Among currently visible/loaded tracks, hide server duplicates (same base title + compatible artist + album).
-    /// Keeps the best quality/metadata copy. Does not merge albums or rewrite artwork.
-    public func hideVisibleServerDuplicateTracks(among tracks: [Track]) {
+    nonisolated(unsafe) private static let serverDupNoiseRegexes: [NSRegularExpression] = {
+        let patterns = [
+            #"\s*[\(\[](?:explicit|clean)(?:\s+(?:version|edition))?[\)\]]"#,
+            #"\s*[\(\[](?:(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?(?:\s+(?:version|edition))?)[\)\]]"#,
+            #"\s*[\(\[](?:album\s+version|single\s+version|lp\s+version|original\s+version|bonus\s+track|digital\s+master|apple\s+digital\s+master|mastered|mono|stereo|deluxe(?:\s+(?:edition|version))?)[\)\]]"#,
+            #"\s+-\s+(?:explicit|clean|(?:\d{4}\s+)?remaster(?:ed)?(?:\s+\d{4})?|album\s+version|single\s+version|bonus\s+track)\s*$"#
+        ]
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    }()
+
+    nonisolated private static func stripNonMusicalTitleNoise(_ title: String) -> String {
+        var current = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !current.isEmpty else { return "" }
+        var changed = true
+        while changed {
+            changed = false
+            for regex in serverDupNoiseRegexes {
+                let range = NSRange(location: 0, length: current.utf16.count)
+                let next = regex.stringByReplacingMatches(in: current, options: [], range: range, withTemplate: "")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if next != current && !next.isEmpty {
+                    current = next
+                    changed = true
+                }
+            }
+        }
+        return current
+    }
+
+    nonisolated private static func extractServerDuplicateTitle(_ rawTitle: String) -> (normalizedBase: String, featured: ArtistParser.TitleFeaturedCreditInfo) {
+        let preStripped = stripNonMusicalTitleNoise(rawTitle)
+        let creditInfo = ArtistParser.parseTitleFeaturedCredit(preStripped)
+        let cleanBase = stripNonMusicalTitleNoise(creditInfo.baseTitle)
+        let normalized = FuzzyMatcher.normalize(cleanBase)
+        let fallback = ServerCredits.nameKey(cleanBase)
+        return (normalized.isEmpty ? fallback : normalized, creditInfo)
+    }
+
+    nonisolated private static func serverArtistTokenSet(for track: Track) -> Set<String> {
+        let raw = ArtistParser.allArtists(
+            forTitle: track.title,
+            artist: track.artist,
+            albumArtist: track.albumArtist
+        )
+        let keys = raw
+            .filter { !ArtistParser.isGenericArtistName($0) && !MetadataSanitizer.isUnknownArtist($0) }
+            .map { ArtistParser.canonicalArtistKey($0) }
+            .filter { !$0.isEmpty }
+        return Set(keys)
+    }
+
+    /// Among currently visible/loaded online tracks, hide server duplicates (same base title + compatible artist).
+    /// Local tracks are never modified by this option.
+    /// Keeps the best quality/metadata copy. Set `normalizeEditionTitles` to `true` only when all `tracks` belong
+    /// to a single album container (such as `AlbumDetailView` or after an album merge) so distinct editions on an
+    /// artist page do not hide each other's tracks.
+    public func hideVisibleServerDuplicateTracks(among tracks: [Track], normalizeEditionTitles: Bool = false) {
         guard settings.hideServerAlbumDuplicates else { return }
         let serverTracks = tracks.filter { $0.isJellyfinItem || $0.metadataSource == .server }
         guard serverTracks.count >= 2 else { return }
@@ -7071,17 +7562,18 @@ public final class LibraryStore {
         // Group by base duplicate key
         var buckets: [String: [Track]] = [:]
         for track in uniqueServerTracks {
-            buckets[Self.serverDuplicateTrackKey(track), default: []].append(track)
+            buckets[Self.serverDuplicateTrackKey(track, normalizeEditionTitles: normalizeEditionTitles), default: []].append(track)
         }
 
         var losers: [Track] = []
         for (_, group) in buckets where group.count >= 2 {
-            // Further partition into truly compatible clusters (checking featured-credit compatibility)
+            // Further partition into truly compatible clusters (checking artist, featured-credit, and duration compatibility)
             var clusters: [[Track]] = []
             for track in group {
                 var added = false
                 for i in 0..<clusters.count {
-                    if let first = clusters[i].first, Self.areServerTracksFeaturedCompatible(first, track) {
+                    if let first = clusters[i].first,
+                       Self.areServerTracksFeaturedCompatible(first, track, normalizeEditionTitles: normalizeEditionTitles) {
                         clusters[i].append(track)
                         added = true
                         break
@@ -7099,39 +7591,57 @@ public final class LibraryStore {
         }
         guard !losers.isEmpty else { return }
 
-        // Skip tracks already exempted via RETURN of an auto-hidden row.
-        let exempt = settings.hideServerDuplicateExemptAlbumIDs
-        let toHide = losers.filter { track in
-            let aid = Self.effectiveServerAlbumID(for: track)
-            if exempt.contains(aid) { return false }
-            return true
-        }
+        // Skip tracks explicitly exempted via RETURN from an automatic HIDDEN row.
+        let exemptTrackIDs = settings.hideServerDuplicateExemptTrackIDs
+        let toHide = losers.filter { !exemptTrackIDs.contains($0.id) }
         guard !toHide.isEmpty else { return }
         hideAutomaticDuplicateTracks(toHide)
     }
 
-    nonisolated private static func effectiveServerAlbumID(for track: Track) -> String {
-        track.jellyfinAlbumId ?? Album(title: track.album, artist: track.artist, year: track.year).id
+    nonisolated private static func duplicateAlbumKey(for albumTitle: String, normalizeEditionTitles: Bool) -> String {
+        guard normalizeEditionTitles else {
+            return ServerCredits.nameKey(albumTitle)
+        }
+        let normalized = normalizeAlbumTitleForMerge(albumTitle)
+        return ServerCredits.nameKey(normalized.isEmpty ? albumTitle : normalized)
     }
 
-    nonisolated private static func serverDuplicateTrackKey(_ track: Track) -> String {
-        let titleCredit = ArtistParser.parseTitleFeaturedCredit(track.title)
-        let baseTitle = ServerCredits.nameKey(titleCredit.baseTitle)
-        let artist = ServerCredits.nameKey(
-            (track.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
-                ? (track.albumArtist ?? track.artist) : track.artist
-        )
-        let album = ServerCredits.nameKey(track.album)
-        return "\(artist)|\(album)|\(baseTitle)"
+    nonisolated private static func serverDuplicateTrackKey(_ track: Track, normalizeEditionTitles: Bool) -> String {
+        let baseTitle = extractServerDuplicateTitle(track.title).normalizedBase
+        if normalizeEditionTitles {
+            // Within a single album container, tracks may have differing albumArtist or edition-suffixed album tags.
+            return baseTitle
+        }
+        let album = duplicateAlbumKey(for: track.album, normalizeEditionTitles: false)
+        return "\(album)|\(baseTitle)"
     }
 
-    nonisolated private static func areServerTracksFeaturedCompatible(_ t1: Track, _ t2: Track) -> Bool {
-        let c1 = ArtistParser.parseTitleFeaturedCredit(t1.title)
-        let c2 = ArtistParser.parseTitleFeaturedCredit(t2.title)
-        guard ServerCredits.nameKey(c1.baseTitle) == ServerCredits.nameKey(c2.baseTitle) else { return false }
-        guard ServerCredits.nameKey(t1.album) == ServerCredits.nameKey(t2.album) else { return false }
+    nonisolated private static func areServerTracksFeaturedCompatible(_ t1: Track, _ t2: Track, normalizeEditionTitles: Bool) -> Bool {
+        let info1 = extractServerDuplicateTitle(t1.title)
+        let info2 = extractServerDuplicateTitle(t2.title)
+        guard !info1.normalizedBase.isEmpty, info1.normalizedBase == info2.normalizedBase else { return false }
 
-        // If both have featured credits in title, verify they don't credit conflicting artists
+        if !normalizeEditionTitles {
+            guard duplicateAlbumKey(for: t1.album, normalizeEditionTitles: false)
+                    == duplicateAlbumKey(for: t2.album, normalizeEditionTitles: false) else { return false }
+        }
+
+        // Prevent hiding different songs on a compilation album that happen to share a title.
+        let artists1 = serverArtistTokenSet(for: t1)
+        let artists2 = serverArtistTokenSet(for: t2)
+        if !artists1.isEmpty && !artists2.isEmpty && artists1.isDisjoint(with: artists2) {
+            return false
+        }
+
+        // Guard against hiding genuinely different-length cuts (e.g. radio edit vs long extended/medley).
+        if t1.duration > 0 && t2.duration > 0 && abs(t1.duration - t2.duration) > 15.0 {
+            return false
+        }
+
+        let c1 = info1.featured
+        let c2 = info2.featured
+
+        // If both have featured credits in title, verify they don't credit conflicting artists.
         if c1.hasFeaturedCredit && c2.hasFeaturedCredit {
             let s1 = Set(c1.featuredArtists.map { ArtistParser.canonicalArtistKey($0) })
             let s2 = Set(c2.featuredArtists.map { ArtistParser.canonicalArtistKey($0) })
@@ -7144,18 +7654,19 @@ public final class LibraryStore {
             let featuredInfo = c1.hasFeaturedCredit ? c1 : c2
 
             // Check if plainTrack has these featured artists in metadata
-            let plainArtists = Set(ArtistParser.allArtists(
-                forTitle: plainTrack.title,
-                artist: plainTrack.artist,
-                albumArtist: plainTrack.albumArtist
-            ).map { ArtistParser.canonicalArtistKey($0) })
-
+            let plainArtists = serverArtistTokenSet(for: plainTrack)
             let guestKeys = Set(featuredInfo.featuredArtists.map { ArtistParser.canonicalArtistKey($0) })
             if !guestKeys.isDisjoint(with: plainArtists) {
                 return true
             }
 
-            // Alternatively, if they have matching track/disc number and duration within 3 seconds
+            // Inside a single album container, compatible lead artist + matching duration (<= 5 s) is the same recording
+            // even across bonus discs or differing/missing track numbers.
+            if normalizeEditionTitles && t1.duration > 0 && t2.duration > 0 && abs(t1.duration - t2.duration) <= 5.0 {
+                return true
+            }
+
+            // Fallback across separate albums: matching track/disc number and duration within 3 seconds
             let d1 = t1.discNumber ?? 1
             let d2 = t2.discNumber ?? 1
             let n1 = t1.trackNumber ?? 0
@@ -7238,7 +7749,9 @@ public final class LibraryStore {
         // Already auto-hidden?
         let already = Set(hiddenItems.filter { $0.kind == .autoDuplicate }.flatMap { $0.records.map(\.track.id) })
         let fresh = tracks.filter { !already.contains($0.id) }
-        guard !fresh.isEmpty else { return }
+        let allTargetIDs = Set(tracks.map(\.id))
+        let hasLingering = self.tracks.contains { allTargetIDs.contains($0.id) }
+        guard !fresh.isEmpty || hasLingering else { return }
 
         let now = Date()
         for track in fresh {
@@ -7259,12 +7772,19 @@ public final class LibraryStore {
             }
             JellyfinDownloadManager.shared.deleteDownload(trackId: track.id)
         }
-        let freshIDs = Set(fresh.map(\.id))
-        self.tracks.removeAll { freshIDs.contains($0.id) }
-        for i in 0..<playlists.count {
-            playlists[i].trackIDs.removeAll { freshIDs.contains($0) }
+        // Ensure lingering tracks that were already in hiddenItems also stay blocked on sync.
+        for track in tracks where already.contains(track.id) {
+            if let itemId = hiddenServerItemID(for: track) {
+                settings.removedJellyfinItemIDs.insert(itemId)
+            }
         }
-        hiddenItemsDidChange()
+        self.tracks.removeAll { allTargetIDs.contains($0.id) }
+        for i in 0..<playlists.count {
+            playlists[i].trackIDs.removeAll { allTargetIDs.contains($0) }
+        }
+        if !fresh.isEmpty {
+            hiddenItemsDidChange()
+        }
         saveSettings()
         savePlaylists()
         rebuildAlbumsAndArtists()
@@ -7439,7 +7959,7 @@ public final class LibraryStore {
 
     // Record track played and update its album in LATEST PLAYS
     public func recordTrackPlayed(_ track: Track) {
-        if let album = findAlbum(title: track.album, artist: track.albumArtist ?? track.artist) ?? findAlbum(title: track.album) {
+        if let album = findAlbum(for: track) {
             recordAlbumPlayed(albumID: album.id)
         } else {
             let cleanArtist = (track.albumArtist ?? track.artist).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -7558,10 +8078,12 @@ public final class LibraryStore {
             let fileSig = computeFileSignature(fileName: track.url.lastPathComponent, size: track.fileInfo?.fileSizeBytes ?? 0)
 
             if let existing = downloadedMetadataCache.recordsByFilePath[path] {
-                // If the track was updated locally, has new artwork, or gained a valid artist over stale unknown, update cache record
+                // If the track was updated locally, has new artwork, or gained a valid artist or album over stale unknown, update cache record
                 let existingArtist = existing.appliedArtist ?? ""
                 let gainedValidArtist = !track.artist.isEmpty && !MetadataSanitizer.isUnknownArtist(track.artist) && MetadataSanitizer.isUnknownArtist(existingArtist)
-                if existing.cachedArtworkKey != track.artworkKey || existing.filePath != path || gainedValidArtist {
+                let existingAlbum = existing.appliedAlbum ?? ""
+                let gainedValidAlbum = !track.album.isEmpty && !MetadataSanitizer.isUnknownAlbum(track.album) && MetadataSanitizer.isUnknownAlbum(existingAlbum)
+                if existing.cachedArtworkKey != track.artworkKey || existing.filePath != path || gainedValidArtist || gainedValidAlbum {
                     let updated = CachedTrackMetadataRecord(
                         onlineMetadata: existing.onlineMetadata,
                         localTrackSignature: sig,
@@ -7573,7 +8095,7 @@ public final class LibraryStore {
                         wasApplied: existing.wasApplied,
                         appliedTitle: existing.appliedTitle,
                         appliedArtist: gainedValidArtist ? track.artist : existing.appliedArtist,
-                        appliedAlbum: existing.appliedAlbum,
+                        appliedAlbum: gainedValidAlbum ? track.album : existing.appliedAlbum,
                         appliedAlbumArtist: existing.appliedAlbumArtist,
                         appliedGenre: existing.appliedGenre,
                         appliedYear: existing.appliedYear,
@@ -7723,6 +8245,8 @@ public final class LibraryStore {
                         artist: appliedArtist,
                         album: appliedAlbum,
                         albumArtist: record.appliedAlbumArtist ?? track.albumArtist,
+                        composer: track.composer,
+                        performer: track.performer,
                         genre: record.appliedGenre ?? track.genre,
                         year: record.appliedYear ?? track.year,
                         trackNumber: record.appliedTrackNumber ?? track.trackNumber,
@@ -7730,12 +8254,22 @@ public final class LibraryStore {
                         deluxeTrackNumber: record.appliedDeluxeTrackNumber ?? track.deluxeTrackNumber,
                         totalTracks: record.appliedTotalTracks ?? track.totalTracks,
                         discNumber: record.appliedDiscNumber ?? track.discNumber,
+                        discTotal: track.discTotal,
                         duration: track.duration,
                         url: track.url,
                         artworkKey: record.cachedArtworkKey ?? track.artworkKey,
                         dateAdded: track.dateAdded,
                         fileInfo: track.fileInfo,
-                        lyrics: track.lyrics
+                        lyrics: track.lyrics,
+                        isAlternate: track.isAlternate,
+                        folderID: track.folderID,
+                        relativePath: track.relativePath,
+                        metadataSource: track.metadataSource,
+                        tagSnapshot: track.tagSnapshot,
+                        jellyfinItemId: track.jellyfinItemId,
+                        jellyfinAlbumId: track.jellyfinAlbumId,
+                        serverCoverArtId: track.serverCoverArtId,
+                        serverCredits: track.serverCredits
                     )
                 } else if track.artworkKey == nil, let artKey = record.cachedArtworkKey {
                     currentTrack = track.withArtworkKey(artKey)
@@ -8622,6 +9156,33 @@ public final class LibraryStore {
 
                 self.applyLoadedLibraryState(state)
 
+                let triggerOneTimeMetadataHealIfNeeded: @MainActor () -> Void = { [weak self] in
+                    guard let self = self else { return }
+                    // Restore any tracks previously auto-hidden by cross-album normalization so genuine duplicates re-evaluate cleanly.
+                    if !UserDefaults.standard.bool(forKey: "restored_cross_album_auto_dups_v1") {
+                        UserDefaults.standard.set(true, forKey: "restored_cross_album_auto_dups_v1")
+                        self.clearAutomaticHiddenDuplicates(restoreTracks: true)
+                    }
+                    guard !UserDefaults.standard.bool(forKey: "library_metadata_healed_v2") else { return }
+                    UserDefaults.standard.set(true, forKey: "library_metadata_healed_v2")
+                    guard !self.settings.linkedFolders.isEmpty else { return }
+                    let foldersSnapshot = self.settings.linkedFolders
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        for folder in foldersSnapshot {
+                            var waitSteps = 0
+                            while self.isScanning && waitSteps < 120 {
+                                waitSteps += 1
+                                try? await Task.sleep(nanoseconds: 250_000_000)
+                            }
+                            if let url = SecurityScopedBookmark.shared.resolveAndAccessBookmark(folderID: folder.id, bookmarkData: folder.bookmarkData) ??
+                                (folder.path.map { URL(fileURLWithPath: $0) }) {
+                                await self.rescanSingleFolder(folder: folder, url: url, forceFullScan: true)
+                            }
+                        }
+                    }
+                }
+
                 if hashMismatch {
                     // Server tracks are re-organized too (server pass-through replaces the old folder parsing);
                     // only tracks whose organized fields change are upserted, then everything regroups once.
@@ -8658,8 +9219,11 @@ public final class LibraryStore {
                         await MainActor.run {
                             self.applyLoadedLibraryState(rebuilt)
                             self.saveLibrary()
+                            triggerOneTimeMetadataHealIfNeeded()
                         }
                     }
+                } else {
+                    triggerOneTimeMetadataHealIfNeeded()
                 }
             }
         }
@@ -8975,14 +9539,12 @@ extension LibraryStore {
         ensureHiddenItemsLoaded()
         hiddenItems.removeAll { $0.id == item.id }
         if item.kind == .autoDuplicate {
-            // Restore tracks; exempt album id when known so navigate-time hide won't immediately re-hide.
+            // Restore tracks; exempt only the returned track IDs so new duplicates added later still hide.
             for record in item.records {
                 if let itemId = hiddenServerItemID(for: record.track) {
                     settings.removedJellyfinItemIDs.remove(itemId)
                 }
-                if let albumID = record.track.jellyfinAlbumId, !albumID.isEmpty {
-                    settings.hideServerDuplicateExemptAlbumIDs.insert(albumID)
-                }
+                settings.hideServerDuplicateExemptTrackIDs.insert(record.track.id)
             }
             saveSettings()
             restoreHiddenRecords(item.records)

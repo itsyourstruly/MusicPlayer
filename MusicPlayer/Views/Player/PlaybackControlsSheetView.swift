@@ -53,7 +53,9 @@ public struct PlaybackControlsSheetView: View {
                     }
                 }
                 .padding(.vertical, 16)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(appTheme.backgroundColor.ignoresSafeArea())
             .navigationTitle(AppCapitalization.format("PLAYBACK", enabled: isCaps))
             .navigationBarTitleDisplayMode(.inline)

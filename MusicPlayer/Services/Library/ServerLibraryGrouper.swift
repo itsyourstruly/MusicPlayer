@@ -88,6 +88,58 @@ nonisolated enum ServerLibraryGrouper {
         }
     }
 
+    private static func firstPositiveYear(_ years: Int?...) -> Int? {
+        for y in years {
+            if let y, y > 0 { return y }
+        }
+        return nil
+    }
+
+    /// Bucket key for consolidating same-server split units: folds punctuation and explicit/clean tags without merging distinct editions.
+    private static func splitUnitTitleKey(_ rawTitle: String) -> String {
+        let stripped = rawTitle
+            .replacingOccurrences(of: #"\s*[\(\[]\s*(?:explicit|clean)\s*[\)\]]"#, with: "", options: [.regularExpression, .caseInsensitive])
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let norm = FuzzyMatcher.normalize(stripped)
+        return norm.isEmpty ? ServerCredits.nameKey(rawTitle) : norm
+    }
+
+    private static func trackArtistKeys(of track: Track) -> Set<String> {
+        let parsed = ArtistParser.parseArtists(from: track.artist).map { ArtistParser.canonicalArtistKey($0) }
+        return Set(parsed.filter { !$0.isEmpty && $0 != "unknown artist" && $0 != "various artists" })
+    }
+
+    private static func isExactTrackMatch(_ lhs: Track, _ rhs: Track) -> Bool {
+        let normL = FuzzyMatcher.normalize(ArtistParser.parseTitleFeaturedCredit(lhs.title).baseTitle)
+        let normR = FuzzyMatcher.normalize(ArtistParser.parseTitleFeaturedCredit(rhs.title).baseTitle)
+        guard !normL.isEmpty, normL == normR else { return false }
+        guard DiscographyClassifier.isAlternateTrack(lhs) == DiscographyClassifier.isAlternateTrack(rhs) else { return false }
+        if lhs.duration > 0 && rhs.duration > 0 && abs(lhs.duration - rhs.duration) > 5.0 { return false }
+        let artistsL = trackArtistKeys(of: lhs)
+        let artistsR = trackArtistKeys(of: rhs)
+        if !artistsL.isEmpty && !artistsR.isEmpty && artistsL.isDisjoint(with: artistsR) { return false }
+        return true
+    }
+
+    private static func mergeUnit(_ targetIdx: Int, _ candidate: Unit, into units: inout [Unit]) {
+        if units[targetIdx].artistKeys.isEmpty {
+            for k in candidate.artistKeys where units[targetIdx].artistNames[k] == nil {
+                units[targetIdx].artistNames[k] = candidate.artistNames[k]
+                units[targetIdx].artistKeys.append(k)
+            }
+            for (k, id) in candidate.artistIDs where units[targetIdx].artistIDs[k] == nil {
+                units[targetIdx].artistIDs[k] = id
+            }
+        }
+        for (k, name) in candidate.entityCandidates where units[targetIdx].entityCandidates[k] == nil {
+            units[targetIdx].entityCandidates[k] = name
+        }
+        for (k, id) in candidate.entityIDs where units[targetIdx].entityIDs[k] == nil {
+            units[targetIdx].entityIDs[k] = id
+        }
+        units[targetIdx].tracks.append(contentsOf: candidate.tracks)
+    }
+
     static func sourceKey(of track: Track) -> String {
         track.folderID?.uuidString ?? "local"
     }
@@ -98,8 +150,71 @@ nonisolated enum ServerLibraryGrouper {
         return source + ":" + id
     }
 
+    private static func unitCandidateArtistKeys(_ unit: Unit) -> Set<String> {
+        var result = Set<String>()
+        for k in unit.artistKeys where !k.isEmpty && k != "unknown artist" && k != "various artists" {
+            result.insert(k)
+        }
+        for k in unit.entityCandidates.keys where !k.isEmpty && k != "unknown artist" && k != "various artists" {
+            result.insert(k)
+        }
+        for part in ArtistParser.parseArtists(from: unit.displayArtist) {
+            let k = ServerCredits.nameKey(part)
+            if !k.isEmpty && k != "unknown artist" && k != "various artists" {
+                result.insert(k)
+            }
+        }
+        if result.isEmpty {
+            let fallback = ServerCredits.nameKey(unit.displayArtist)
+            if !fallback.isEmpty { result.insert(fallback) }
+        }
+        return result
+    }
+
     private static func mergeKey(artistKeys: [String], title: String) -> String {
         artistKeys.sorted().joined(separator: "\u{1F}") + "||" + ServerCredits.nameKey(title)
+    }
+
+    /// Splits a raw album-artist credit into individual co-lead artist names unless protected by a user `joinedArtists` rule
+    /// or `ArtistParser` compound-artist exceptions (so collaborative releases credit every co-lead artist).
+    private static func splitAlbumArtistNames(_ rawName: String, joinedArtists: [String]) -> [String] {
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return [] }
+        if !joinedArtists.isEmpty {
+            let rawCanonical = ArtistParser.canonicalArtistKey(trimmed)
+            let rawParts = ArtistParser.parseArtists(from: trimmed).map { ArtistParser.canonicalArtistKey($0) }
+            for joined in joinedArtists {
+                if rawCanonical == ArtistParser.canonicalArtistKey(joined) {
+                    return [joined]
+                }
+                let joinedParts = ArtistParser.parseArtists(from: joined).map { ArtistParser.canonicalArtistKey($0) }
+                if joinedParts.count > 1 && Set(joinedParts) == Set(rawParts) {
+                    return [joined]
+                }
+            }
+        }
+        let parsed = ArtistParser.parseArtists(from: trimmed)
+        return parsed.isEmpty ? [trimmed] : parsed
+    }
+
+    private static func expandedAlbumArtistRefs(
+        _ refs: [(id: String?, name: String)],
+        joinedArtists: [String]
+    ) -> [(id: String?, name: String)] {
+        var expanded: [(id: String?, name: String)] = []
+        expanded.reserveCapacity(refs.count)
+        for ref in refs {
+            let parts = splitAlbumArtistNames(ref.name, joinedArtists: joinedArtists)
+            if parts.count > 1 {
+                // Combined strings represent multiple distinct artists, so do not propagate one server ID across all of them.
+                for part in parts {
+                    expanded.append((id: nil, name: part))
+                }
+            } else {
+                expanded.append((id: ref.id, name: parts.first ?? ref.name))
+            }
+        }
+        return expanded
     }
 
     static func merge(
@@ -157,7 +272,7 @@ nonisolated enum ServerLibraryGrouper {
                     displayArtist: display.isEmpty ? "Unknown Artist" : display
                 ))
             }
-            for ref in track.serverAlbumArtistRefs {
+            for ref in expandedAlbumArtistRefs(track.serverAlbumArtistRefs, joinedArtists: joinedArtists) {
                 let k = ServerCredits.nameKey(ref.name)
                 guard !k.isEmpty else { continue }
                 if units[index].artistIDs[k] == nil, let id = scopedArtistID(ref.id, source: source) {
@@ -177,12 +292,121 @@ nonisolated enum ServerLibraryGrouper {
             }
             units[index].tracks.append(track)
         }
+        // Fallback to album display artist only when the server omitted structured album-artist refs.
+        for i in units.indices where units[i].artistKeys.isEmpty {
+            let candidates = splitAlbumArtistNames(units[i].displayArtist, joinedArtists: joinedArtists)
+            for name in candidates {
+                let k = ServerCredits.nameKey(name)
+                guard !k.isEmpty, k != "unknown artist", units[i].artistNames[k] == nil else { continue }
+                units[i].artistNames[k] = name
+                units[i].artistKeys.append(k)
+            }
+        }
         units.sort { lhs, rhs in
             let lo = orderIndex[lhs.sourceKey] ?? Int.max
             let ro = orderIndex[rhs.sourceKey] ?? Int.max
             if lo != ro { return lo < ro }
             if lhs.sourceKey != rhs.sourceKey { return lhs.sourceKey < rhs.sourceKey }
             return lhs.serverAlbumID < rhs.serverAlbumID
+        }
+
+        // 1b. Consolidate same-server split units that belong to the same album
+        // (e.g. a server assigned separate albumIDs to tracks of the same album, or a track lacked albumArtist).
+        if units.count > 1 {
+            var bucketsBySourceAndTitle: [String: [Int]] = [:]
+            bucketsBySourceAndTitle.reserveCapacity(units.count)
+            for (idx, u) in units.enumerated() {
+                let tKey = Self.splitUnitTitleKey(u.title)
+                guard !tKey.isEmpty, tKey != "unknown album",
+                      !u.serverAlbumID.contains("|t:"), !u.serverAlbumID.contains("|a:") else { continue }
+                bucketsBySourceAndTitle["\(u.sourceKey)|\(tKey)", default: []].append(idx)
+            }
+            var absorbed = Set<Int>()
+            for (_, indices) in bucketsBySourceAndTitle where indices.count > 1 {
+                let sortedIndices = indices.sorted {
+                    if units[$0].tracks.count != units[$1].tracks.count {
+                        return units[$0].tracks.count > units[$1].tracks.count
+                    }
+                    return $0 < $1
+                }
+                var primaryIndices: [Int] = []
+                for idx in sortedIndices {
+                    let candidate = units[idx]
+                    let candYear = candidate.tracks.compactMap(\.year).first(where: { $0 > 0 })
+                    let candArtists = Self.unitCandidateArtistKeys(candidate)
+                    if let targetIdx = primaryIndices.first(where: { pIdx in
+                        let primary = units[pIdx]
+                        let primYear = primary.tracks.compactMap(\.year).first(where: { $0 > 0 })
+                        let sameAlbumArtists = !primary.artistKeys.isEmpty && primary.artistKeys == candidate.artistKeys
+                        // Merge single-track splits of the same album even when the track carries a differing year or guest credit.
+                        if let y1 = primYear, let y2 = candYear, y1 != y2, !sameAlbumArtists, candidate.tracks.count > 1 {
+                            return false
+                        }
+                        let primArtists = Self.unitCandidateArtistKeys(primary)
+                        return !primArtists.isDisjoint(with: candArtists)
+                    }) {
+                        Self.mergeUnit(targetIdx, candidate, into: &units)
+                        absorbed.insert(idx)
+                    } else {
+                        primaryIndices.append(idx)
+                    }
+                }
+            }
+            if !absorbed.isEmpty {
+                units = units.enumerated().compactMap { absorbed.contains($0.offset) ? nil : $0.element }
+            }
+        }
+
+        // 1c. Merge stray 1-track server splits whose track is an exact match for a track in a multi-track album
+        // on the same server (preserving the single's metadata/year into the album).
+        if units.count > 1 {
+            var trackTitleBuckets: [String: [(unitIdx: Int, track: Track)]] = [:]
+            var multiTrackArtistKeys: [Int: Set<String>] = [:]
+            for (uIdx, u) in units.enumerated() where u.tracks.count >= 2
+                && !u.serverAlbumID.contains("|t:") && !u.serverAlbumID.contains("|a:") {
+                multiTrackArtistKeys[uIdx] = Self.unitCandidateArtistKeys(u)
+                for pt in u.tracks {
+                    let normTrack = FuzzyMatcher.normalize(ArtistParser.parseTitleFeaturedCredit(pt.title).baseTitle)
+                    guard !normTrack.isEmpty else { continue }
+                    trackTitleBuckets["\(u.sourceKey)|\(normTrack)", default: []].append((uIdx, pt))
+                }
+            }
+            var absorbed = Set<Int>()
+            for (cIdx, cand) in units.enumerated() where cand.tracks.count == 1
+                && !cand.serverAlbumID.contains("|t:") && !cand.serverAlbumID.contains("|a:") {
+                let ct = cand.tracks[0]
+                let normTrack = FuzzyMatcher.normalize(ArtistParser.parseTitleFeaturedCredit(ct.title).baseTitle)
+                guard !normTrack.isEmpty,
+                      let matches = trackTitleBuckets["\(cand.sourceKey)|\(normTrack)"],
+                      !matches.isEmpty else { continue }
+                let candArtists = Self.unitCandidateArtistKeys(cand)
+                let candYear = ct.year.flatMap { $0 > 0 ? $0 : nil }
+                let candAlbumKey = Self.splitUnitTitleKey(cand.title)
+
+                let bestTarget = matches
+                    .filter { entry in
+                        let primArtists = multiTrackArtistKeys[entry.unitIdx] ?? []
+                        guard !primArtists.isDisjoint(with: candArtists) else { return false }
+                        return Self.isExactTrackMatch(ct, entry.track)
+                    }
+                    .max { lhs, rhs in
+                        func score(_ entry: (unitIdx: Int, track: Track)) -> (Int, Int, Int) {
+                            let prim = units[entry.unitIdx]
+                            let sameAlbum = Self.splitUnitTitleKey(prim.title) == candAlbumKey ? 1 : 0
+                            let sameYear = (candYear != nil && prim.tracks.contains { $0.year == candYear }) ? 1 : 0
+                            return (sameAlbum, sameYear, prim.tracks.count)
+                        }
+                        return score(lhs) < score(rhs)
+                    }
+
+                if let targetIdx = bestTarget?.unitIdx {
+                    Self.mergeUnit(targetIdx, cand, into: &units)
+                    absorbed.insert(cIdx)
+                }
+            }
+            if !absorbed.isEmpty {
+                units = units.enumerated().compactMap { absorbed.contains($0.offset) ? nil : $0.element }
+            }
         }
 
         // 2. Local albums register first so a matching server album joins the existing local album (keeps its ID).
@@ -192,7 +416,7 @@ nonisolated enum ServerLibraryGrouper {
         for album in localAlbums {
             var keys: [String] = []
             var names: [String: String] = [:]
-            for part in ArtistParser.parseArtists(from: album.artist) {
+            for part in splitAlbumArtistNames(album.artist, joinedArtists: joinedArtists) {
                 let k = ServerCredits.nameKey(part)
                 guard !k.isEmpty, names[k] == nil else { continue }
                 names[k] = part
@@ -229,11 +453,69 @@ nonisolated enum ServerLibraryGrouper {
         // 4. Build final albums.
         var finalAlbums: [Album] = []
         finalAlbums.reserveCapacity(groups.count)
+        var finalAlbumIndexByID: [String: Int] = [:]
+        finalAlbumIndexByID.reserveCapacity(groups.count)
+        var serverEntryIndexByAlbumID: [String: Int] = [:]
         var replacedLocalAlbums: [String: Album] = [:]
         var serverAlbumEntries: [(album: Album, keys: [String], names: [String: String], ids: [String: String], units: [Unit])] = []
+
+        func unifyTrackArtwork(_ tracks: [Track], artworkKey: String?) -> [Track] {
+            guard let key = artworkKey, !key.isEmpty else { return tracks }
+            return tracks.map { $0.artworkKey == key ? $0 : $0.withArtworkKey(key) }
+        }
+
+        func mergeAlbums(_ existing: Album, _ incoming: Album) -> Album {
+            var seenTrackIDs = Set(existing.tracks.map(\.id))
+            var mergedTracks = existing.tracks
+            for t in incoming.tracks where seenTrackIDs.insert(t.id).inserted {
+                mergedTracks.append(t)
+            }
+            let mergedArtworkKey = existing.artworkKey ?? incoming.artworkKey
+            mergedTracks = unifyTrackArtwork(mergedTracks, artworkKey: mergedArtworkKey)
+            let mergedAlbumArtistKeys: [String]?
+            if let eKeys = existing.albumArtistKeys, !eKeys.isEmpty {
+                if let iKeys = incoming.albumArtistKeys, !iKeys.isEmpty {
+                    var seen = Set(eKeys)
+                    mergedAlbumArtistKeys = eKeys + iKeys.filter { seen.insert($0).inserted }
+                } else {
+                    mergedAlbumArtistKeys = eKeys
+                }
+            } else {
+                mergedAlbumArtistKeys = incoming.albumArtistKeys
+            }
+            let mergedFeaturedSet = Set(existing.featuredArtistKeys ?? []).union(incoming.featuredArtistKeys ?? [])
+            return Album(
+                title: existing.title,
+                artist: existing.artist,
+                year: Self.firstPositiveYear(
+                    existing.resolvedYear,
+                    existing.year,
+                    incoming.resolvedYear,
+                    incoming.year,
+                    mergedTracks.compactMap(\.year).first(where: { $0 > 0 })
+                ),
+                genre: existing.genre ?? incoming.genre,
+                artworkKey: mergedArtworkKey,
+                tracks: mergedTracks,
+                groupKey: existing.groupKey,
+                albumArtistKeys: mergedAlbumArtistKeys,
+                featuredArtistKeys: mergedFeaturedSet.isEmpty ? existing.featuredArtistKeys : mergedFeaturedSet.sorted(),
+                sortName: existing.sortName ?? incoming.sortName
+            )
+        }
+
         for group in groups {
             guard !group.units.isEmpty else {
-                if let local = group.local { finalAlbums.append(local) }
+                if let local = group.local {
+                    if let existingIdx = finalAlbumIndexByID[local.id] {
+                        let merged = mergeAlbums(finalAlbums[existingIdx], local)
+                        finalAlbums[existingIdx] = merged
+                        replacedLocalAlbums[local.id] = merged
+                    } else {
+                        finalAlbumIndexByID[local.id] = finalAlbums.count
+                        finalAlbums.append(local)
+                    }
+                }
                 continue
             }
             var keys = group.localKeys
@@ -251,15 +533,18 @@ nonisolated enum ServerLibraryGrouper {
                 for (k, name) in unit.entityCandidates where entityNames[k] == nil { entityNames[k] = name }
             }
             let keySet = Set(keys)
-            // Featured = track-artist entities that are not album artists (compared by server id, then by name).
+            let canonicalKeySet = Set(keys.map { ArtistParser.canonicalArtistKey($0) })
+            // Featured = track-artist entities that are not album artists (compared by server id, name, or canonical key).
             var featured = Set<String>()
             for unit in group.units {
-                for k in unit.entityCandidates.keys where !keySet.contains(k) {
+                for k in unit.entityCandidates.keys
+                    where !keySet.contains(k) && !canonicalKeySet.contains(ArtistParser.canonicalArtistKey(k)) {
                     if let id = unit.entityIDs[k], albumArtistIDSet.contains(id) { continue }
                     featured.insert(k)
                 }
             }
             let unitTracks = group.units.flatMap(\.tracks)
+            let serverArtworkKey = unitTracks.compactMap(\.artworkKey).first(where: { !$0.isEmpty })
             let first = group.units[0]
             let sortName = orderedCatalogs.lazy.compactMap { $0.albumSortNames[first.serverAlbumID.components(separatedBy: "|").first ?? ""] }.first
 
@@ -271,35 +556,64 @@ nonisolated enum ServerLibraryGrouper {
                         if !k.isEmpty, !keySet.contains(k) { featured.insert(k) }
                     }
                 }
+                let localArtworkKey = (local.artworkKey?.isEmpty == false) ? local.artworkKey : nil
+                let resolvedArtworkKey = localArtworkKey ?? serverArtworkKey
                 album = Album(
                     title: local.title,
                     artist: local.artist,
-                    year: local.year,
+                    year: Self.firstPositiveYear(
+                        local.resolvedYear,
+                        local.year,
+                        unitTracks.compactMap(\.year).first(where: { $0 > 0 })
+                    ),
                     genre: local.genre ?? unitTracks.first?.genre,
-                    artworkKey: local.artworkKey,
-                    tracks: local.tracks + unitTracks,
+                    artworkKey: resolvedArtworkKey,
+                    tracks: unifyTrackArtwork(local.tracks + unitTracks, artworkKey: resolvedArtworkKey),
                     groupKey: local.groupKey,
-                    albumArtistKeys: keys,
+                    albumArtistKeys: keys.isEmpty ? nil : keys,
                     featuredArtistKeys: featured.sorted(),
                     sortName: local.sortName ?? sortName
                 )
-                replacedLocalAlbums[local.id] = album
             } else {
                 album = Album(
                     title: first.title,
                     artist: first.displayArtist,
                     year: unitTracks.compactMap(\.year).first(where: { $0 > 0 }),
                     genre: unitTracks.first?.genre,
-                    artworkKey: first.tracks.compactMap(\.artworkKey).first(where: { !$0.isEmpty }),
-                    tracks: unitTracks,
+                    artworkKey: serverArtworkKey,
+                    tracks: unifyTrackArtwork(unitTracks, artworkKey: serverArtworkKey),
                     groupKey: "srv_" + group.mergeKey,
-                    albumArtistKeys: keys,
+                    albumArtistKeys: keys.isEmpty ? nil : keys,
                     featuredArtistKeys: featured.sorted(),
                     sortName: sortName
                 )
             }
-            finalAlbums.append(album)
-            serverAlbumEntries.append((album, keys, names, ids, group.units))
+
+            if let existingIdx = finalAlbumIndexByID[album.id] {
+                let merged = mergeAlbums(finalAlbums[existingIdx], album)
+                finalAlbums[existingIdx] = merged
+                if let local = group.local { replacedLocalAlbums[local.id] = merged }
+                if let entryIdx = serverEntryIndexByAlbumID[merged.id] {
+                    serverAlbumEntries[entryIdx].album = merged
+                    for k in keys where serverAlbumEntries[entryIdx].names[k] == nil {
+                        serverAlbumEntries[entryIdx].names[k] = names[k]
+                        serverAlbumEntries[entryIdx].keys.append(k)
+                    }
+                    for (k, id) in ids where serverAlbumEntries[entryIdx].ids[k] == nil {
+                        serverAlbumEntries[entryIdx].ids[k] = id
+                    }
+                    serverAlbumEntries[entryIdx].units.append(contentsOf: group.units)
+                } else {
+                    serverEntryIndexByAlbumID[merged.id] = serverAlbumEntries.count
+                    serverAlbumEntries.append((merged, keys, names, ids, group.units))
+                }
+            } else {
+                finalAlbumIndexByID[album.id] = finalAlbums.count
+                finalAlbums.append(album)
+                if let local = group.local { replacedLocalAlbums[local.id] = album }
+                serverEntryIndexByAlbumID[album.id] = serverAlbumEntries.count
+                serverAlbumEntries.append((album, keys, names, ids, group.units))
+            }
         }
 
         // 5. Artists: local artists keep their instances unless they gain server content; server album artists are the entities.

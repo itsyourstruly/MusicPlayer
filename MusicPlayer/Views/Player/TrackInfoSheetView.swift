@@ -28,6 +28,8 @@ public struct TrackInfoSheetView: View {
     @State private var isProcessingAction: Bool = false
     /// Bumped after REMOVE DOWNLOAD so the actions section re-reads the download state.
     @State private var downloadRemovalTick: Int = 0
+    /// Extra tags read lazily on-demand when viewing this sheet.
+    @State private var extraFileTags: [AudioMetadataTagItem] = []
 
     // 12 editable tag properties (even if empty)
     @State private var editTitle: String = ""
@@ -95,7 +97,9 @@ public struct TrackInfoSheetView: View {
                 .padding(.horizontal, 20)
                 .padding(.vertical, 20)
                 .padding(.bottom, 40)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(appTheme.backgroundColor.ignoresSafeArea())
             .navigationTitle(AppCapitalization.format("FILE INFO", enabled: isCaps))
             .navigationBarTitleDisplayMode(.inline)
@@ -120,6 +124,9 @@ public struct TrackInfoSheetView: View {
                 }
             } message: {
                 Text("This track will be hidden from your library and will not appear in the app. The audio file itself will remain intact.")
+            }
+            .task(id: currentTrack.id) {
+                await loadExtraFileTags(for: currentTrack)
             }
         }
     }
@@ -249,6 +256,10 @@ public struct TrackInfoSheetView: View {
                     }
 
                     infoRow(label: "ARTWORK", value: AppCapitalization.format(currentTrack.artworkKey != nil ? "EMBEDDED (CACHED)" : "NONE / DEFAULT", enabled: isCaps))
+
+                    ForEach(extraFileTags) { tag in
+                        infoRow(label: tag.label, value: tag.value)
+                    }
                 }
 
                 if libraryStore != nil && currentTrack.supportsMetadataLookup {
@@ -444,6 +455,7 @@ public struct TrackInfoSheetView: View {
         if success {
             if let updated = libraryStore.tracks.first(where: { $0.id == currentTrack.id }) {
                 self.currentTrack = updated
+                Task { await loadExtraFileTags(for: updated) }
             }
             HapticFeedback.notificationSuccess()
             withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
@@ -554,6 +566,98 @@ public struct TrackInfoSheetView: View {
             return "\(AppCapitalization.format("DOWNLOADED FROM", enabled: isCaps)) \(serverDescription)"
         }
         return serverDescription
+    }
+
+    private func loadExtraFileTags(for targetTrack: Track) async {
+        extraFileTags = []
+
+        let isServer = targetTrack.isJellyfinItem || targetTrack.metadataSource == .server
+        let fileURL: URL?
+        if isServer {
+            fileURL = JellyfinDownloadManager.shared.localFileURL(for: targetTrack.id)
+        } else if targetTrack.url.isFileURL && CloudFileAvailability.isLocal(url: targetTrack.url) {
+            fileURL = targetTrack.url
+        } else {
+            fileURL = nil
+        }
+
+        guard let localURL = fileURL else { return }
+
+        let hasYear = (targetTrack.year ?? 0) > 0
+        let hasAlbumArtist = !(targetTrack.albumArtist ?? "").isEmpty
+        let hasComposer = !(targetTrack.composer ?? "").isEmpty
+        let hasPerformer = !(targetTrack.performer ?? "").isEmpty
+        let hasGenre = !(targetTrack.genre ?? "").isEmpty
+        let hasDisc = (targetTrack.discNumber ?? 0) > 0
+        let hasTrack = (targetTrack.trackNumber ?? 0) > 0
+
+        let resolvedTags = await Task.detached(priority: .utility) { () -> [AudioMetadataTagItem] in
+            if Task.isCancelled { return [] }
+            let isAccessing = localURL.startAccessingSecurityScopedResource()
+            defer {
+                if isAccessing {
+                    localURL.stopAccessingSecurityScopedResource()
+                }
+            }
+            guard let meta = FastAudioMetadataReader.readMetadata(for: localURL, includeAllTags: true) else {
+                return []
+            }
+            if Task.isCancelled { return [] }
+
+            var excludedLabels: Set<String> = ["TITLE", "ARTIST", "ALBUM", "ARTWORK"]
+            if hasYear {
+                excludedLabels.insert("RELEASE DATE")
+                excludedLabels.insert("YEAR")
+            }
+            if hasAlbumArtist { excludedLabels.insert("ALBUM ARTIST") }
+            if hasComposer { excludedLabels.insert("COMPOSER") }
+            if hasPerformer { excludedLabels.insert("PERFORMER") }
+            if hasGenre { excludedLabels.insert("GENRE") }
+            if hasDisc {
+                excludedLabels.insert("DISC NUMBER")
+                excludedLabels.insert("DISC")
+            }
+            if hasTrack {
+                excludedLabels.insert("TRACK NUMBER")
+                excludedLabels.insert("TRACK")
+            }
+
+            var items: [AudioMetadataTagItem] = []
+            var seenPairs = Set<String>()
+
+            func appendIfNew(rawKey: String, label: String, value: String) {
+                let normalizedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+                let trimmedValue = value.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !normalizedLabel.isEmpty, !trimmedValue.isEmpty else { return }
+                guard !excludedLabels.contains(normalizedLabel) else { return }
+                let dedupeKey = "\(normalizedLabel)|\(trimmedValue.lowercased())"
+                guard seenPairs.insert(dedupeKey).inserted else { return }
+                items.append(AudioMetadataTagItem(rawKey: rawKey, label: normalizedLabel, value: trimmedValue))
+            }
+
+            if !hasComposer, let comp = meta.composer {
+                appendIfNew(rawKey: "COMPOSER", label: "COMPOSER", value: comp)
+            }
+            if !hasPerformer, let perf = meta.performer {
+                appendIfNew(rawKey: "PERFORMER", label: "PERFORMER", value: perf)
+            }
+            if let comment = meta.comment {
+                appendIfNew(rawKey: "COMMENT", label: "COMMENT", value: comment)
+            }
+            if let subtitle = meta.subtitle {
+                appendIfNew(rawKey: "SUBTITLE", label: "SUBTITLE", value: subtitle)
+            }
+            if let grouping = meta.grouping {
+                appendIfNew(rawKey: "GROUPING", label: "GROUPING", value: grouping)
+            }
+            for tag in meta.additionalTags {
+                appendIfNew(rawKey: tag.rawKey, label: tag.label, value: tag.value)
+            }
+            return items
+        }.value
+
+        guard !Task.isCancelled else { return }
+        extraFileTags = resolvedTags
     }
 
     private func performRemoveFromLibrary() {

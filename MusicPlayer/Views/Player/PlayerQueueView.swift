@@ -79,7 +79,7 @@ public struct PlayerQueueView: View {
                                             title: track.title,
                                             artist: track.artist,
                                             durationText: row.durationText,
-                                            artworkKey: track.artworkKey,
+                                            artworkKey: libraryStore?.resolvedArtworkKey(for: track) ?? track.artworkKey,
                                             albumTitle: track.album,
                                             isNext: false,
                                             kind: .past,
@@ -150,7 +150,7 @@ public struct PlayerQueueView: View {
                                             title: track.title,
                                             artist: track.artist,
                                             durationText: row.durationText,
-                                            artworkKey: track.artworkKey,
+                                            artworkKey: libraryStore?.resolvedArtworkKey(for: track) ?? track.artworkKey,
                                             albumTitle: track.album,
                                             isNext: row.id == viewModel.nextEntryID,
                                             kind: .playNext,
@@ -225,7 +225,7 @@ public struct PlayerQueueView: View {
                                             title: track.title,
                                             artist: track.artist,
                                             durationText: row.durationText,
-                                            artworkKey: track.artworkKey,
+                                            artworkKey: libraryStore?.resolvedArtworkKey(for: track) ?? track.artworkKey,
                                             albumTitle: track.album,
                                             isNext: row.id == viewModel.nextEntryID,
                                             kind: .upNext,
@@ -630,7 +630,7 @@ public struct PlayerQueueView: View {
     private func navigateToAlbum(title: String, artist: String, fallbackTrack: Track) {
         guard !title.isEmpty else { return }
         if let store = libraryStore {
-            selectedAlbum = store.findAlbum(title: title, artist: artist) ?? Album(title: title, artist: artist, tracks: [fallbackTrack])
+            selectedAlbum = store.findAlbum(for: fallbackTrack) ?? store.findAlbum(title: title, artist: artist) ?? Album(title: title, artist: artist, tracks: [fallbackTrack])
         }
     }
 }
@@ -819,6 +819,7 @@ private struct NowPlayingQueueRowView: View {
     @Environment(\.appTheme) private var appTheme
     @Environment(\.isCapitalizationEnabled) private var isCaps: Bool
     @Environment(\.queueGeometry) private var queueGeometry
+    @Environment(LibraryStore.self) private var libraryStore: LibraryStore?
     let onNavigateToArtist: (String) -> Void
     let onNavigateToAlbum: (String, String) -> Void
 
@@ -854,7 +855,7 @@ private struct NowPlayingQueueRowView: View {
             HStack(spacing: 12) {
                 ZStack(alignment: .bottomTrailing) {
                     AlbumArtworkView(
-                        artworkKey: track.artworkKey,
+                        artworkKey: libraryStore?.resolvedArtworkKey(for: track) ?? track.artworkKey,
                         title: track.album,
                         subtitle: track.artist,
                         cornerRadius: 6

@@ -1771,7 +1771,13 @@ public struct SearchResultRowView: View, Equatable {
         guard row.resolvesFromLibrary else { return onSelectAlbum }
         let store = libraryStore
         let select = onSelectAlbum
-        return { album in select(store.findAlbum(title: album.title, artist: album.artist) ?? album) }
+        return { album in
+            let resolved = store.album(forID: album.id)
+                ?? album.tracks.first.flatMap { store.findAlbum(for: $0) }
+                ?? store.findAlbum(title: album.title, artist: album.artist)
+                ?? album
+            select(resolved)
+        }
     }
 
     public var body: some View {
@@ -1840,7 +1846,7 @@ public struct SearchResultRowView: View, Equatable {
             SearchTreeTrackRowView(
                 trackNode: trackNode,
                 queueTracks: { [libraryStore] in
-                    libraryStore.findAlbum(title: trackNode.track.album, artist: trackNode.track.artist)?.tracks ?? [trackNode.track]
+                    libraryStore.findAlbum(for: trackNode.track)?.tracks ?? [trackNode.track]
                 },
                 trackIndex: index,
                 libraryStore: libraryStore,

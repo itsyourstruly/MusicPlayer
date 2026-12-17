@@ -109,9 +109,12 @@ public struct DuplicateResolverView: View {
                         }
                         .padding(.horizontal, 16)
                         .padding(.vertical, 14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(appTheme.backgroundColor.ignoresSafeArea())
             .navigationTitle(AppCapitalization.format("DUPLICATE MANAGER", enabled: isCaps))
             .navigationBarTitleDisplayMode(.inline)

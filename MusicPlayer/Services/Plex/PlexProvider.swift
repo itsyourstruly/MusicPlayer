@@ -242,7 +242,10 @@ nonisolated public struct PlexProvider: MediaServerProvider {
         let duration = durationMs / 1000
         let trackNo = m["index"] as? Int
         let disc = m["parentIndex"] as? Int
-        let year = (m["parentYear"] as? Int) ?? (m["year"] as? Int)
+        let year = Self.validYear(m["parentYear"])
+            ?? Self.validYear(m["year"])
+            ?? Self.yearFromDateString(m["parentOriginallyAvailableAt"] as? String)
+            ?? Self.yearFromDateString(m["originallyAvailableAt"] as? String)
         let albumID = (m["parentRatingKey"] as? String) ?? "\(albumArtist ?? artist)|\(album)"
         let sourcePrefix = String(link.id.uuidString.prefix(8))
         let thumb = (m["parentThumb"] as? String) ?? (m["thumb"] as? String)
@@ -439,6 +442,18 @@ nonisolated public struct PlexProvider: MediaServerProvider {
     public func signOut() async {
         UserDefaults.standard.removeObject(forKey: scanMarkerKey)
         PlexConnectionStore.remove(for: link.id)
+    }
+
+    private static func validYear(_ raw: Any?) -> Int? {
+        if let i = raw as? Int, i > 0 { return i }
+        if let d = raw as? Double, Int(d) > 0 { return Int(d) }
+        if let s = raw as? String, let i = Int(s), i > 0 { return i }
+        return nil
+    }
+
+    private static func yearFromDateString(_ raw: String?) -> Int? {
+        guard let raw, raw.count >= 4, let y = Int(raw.prefix(4)), y >= 1000 else { return nil }
+        return y
     }
 }
 

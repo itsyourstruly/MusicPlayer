@@ -75,6 +75,11 @@ nonisolated struct SubsonicSong: Decodable, Sendable {
             if let s = try? c.decodeIfPresent(String.self, forKey: k) { return Int(s) }
             return nil
         }
+        func parseYear(_ k: CodingKeys) -> Int? {
+            if let y = int(k), y > 0 { return y }
+            if let s = str(k), s.count >= 4, let y = Int(s.prefix(4)), y >= 1000 { return y }
+            return nil
+        }
         guard let id = str(.id) else {
             throw DecodingError.keyNotFound(CodingKeys.id, .init(codingPath: c.codingPath, debugDescription: "song id"))
         }
@@ -86,7 +91,7 @@ nonisolated struct SubsonicSong: Decodable, Sendable {
         albumId = str(.albumId)
         track = int(.track)
         discNumber = int(.discNumber)
-        year = int(.year)
+        year = parseYear(.year)
         genre = str(.genre)
         coverArt = str(.coverArt)
         size = str(.size).flatMap { Int64($0) }
@@ -159,20 +164,36 @@ nonisolated private struct AlbumListBody: Decodable {
         let version: String?
         /// The album's own cover art id (Navidrome `al-…`), served from the server's album artwork cache.
         let coverArt: String?
+        let year: Int?
 
-        enum CodingKeys: String, CodingKey { case id, name, sortName, releaseTypes, isCompilation, version, coverArt }
+        enum CodingKeys: String, CodingKey { case id, name, sortName, releaseTypes, isCompilation, version, coverArt, year }
 
-        // Lenient: unexpected release-info shapes are ignored rather than failing the catalog.
+        // Lenient: accept string or numeric IDs/coverArt/year and ignore unexpected release-info shapes.
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
-            id = try c.decode(String.self, forKey: .id)
-            name = try? c.decodeIfPresent(String.self, forKey: .name)
-            sortName = try? c.decodeIfPresent(String.self, forKey: .sortName)
+            func str(_ k: CodingKeys) -> String? {
+                if let s = try? c.decodeIfPresent(String.self, forKey: k) { return s }
+                if let i = try? c.decodeIfPresent(Int64.self, forKey: k) { return String(i) }
+                return nil
+            }
+            guard let id = str(.id) else {
+                throw DecodingError.keyNotFound(CodingKeys.id, .init(codingPath: c.codingPath, debugDescription: "album id"))
+            }
+            self.id = id
+            name = str(.name)
+            sortName = str(.sortName)
             let types = (try? c.decodeIfPresent([String].self, forKey: .releaseTypes)) ?? nil
             releaseTypes = (types?.isEmpty ?? true) ? nil : types
             isCompilation = (try? c.decodeIfPresent(Bool.self, forKey: .isCompilation)) ?? nil
-            version = (try? c.decodeIfPresent(String.self, forKey: .version)) ?? nil
-            coverArt = (try? c.decodeIfPresent(String.self, forKey: .coverArt)) ?? nil
+            version = str(.version)
+            coverArt = str(.coverArt)
+            if let y = try? c.decodeIfPresent(Int.self, forKey: .year), y > 0 {
+                year = y
+            } else if let s = str(.year), s.count >= 4, let y = Int(s.prefix(4)), y >= 1000 {
+                year = y
+            } else {
+                year = nil
+            }
         }
     }
     struct List: Decodable { let album: [Album]? }
@@ -431,8 +452,10 @@ nonisolated public struct SubsonicProvider: MediaServerProvider {
             songs = try await fetchAllSongsViaAlbums(albumIDs: albums.map(\.id), statusHandler: statusHandler)
         }
         var albumCoverArt: [String: String] = [:]
+        var albumYears: [String: Int] = [:]
         for album in albums {
             if let cover = album.coverArt, !cover.isEmpty { albumCoverArt[album.id] = cover }
+            if let y = album.year, y > 0 { albumYears[album.id] = y }
         }
 
         let existingByID = Dictionary(existingTracks.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
@@ -448,7 +471,8 @@ nonisolated public struct SubsonicProvider: MediaServerProvider {
             }
             let id = TrackIdentity.serverTrackID(sourceID: link.id, kind: .subsonic, itemID: song.id)
             let albumCover = song.albumId.flatMap { albumCoverArt[$0] }
-            mapped.append(mapSong(song, id: id, existing: existingByID[id], albumCoverArt: albumCover))
+            let albumYear = song.albumId.flatMap { albumYears[$0] }
+            mapped.append(mapSong(song, id: id, existing: existingByID[id], albumCoverArt: albumCover, albumYear: albumYear))
         }
 
         let change = ServerChangeDiff.diff(existing: existingTracks, fresh: mapped)
@@ -528,11 +552,12 @@ nonisolated public struct SubsonicProvider: MediaServerProvider {
 
     /// `albumCoverArt` is the album entity's coverArt id; every track of the album then shares one image id and
     /// version (so first-wins and last-wins registration agree). Falls back to the song's own coverArt.
-    private func mapSong(_ song: SubsonicSong, id: UUID, existing: Track?, albumCoverArt: String?) -> Track {
+    private func mapSong(_ song: SubsonicSong, id: UUID, existing: Track?, albumCoverArt: String?, albumYear: Int?) -> Track {
         let title = song.title ?? "Unknown Title"
         let album = song.album ?? "Unknown Album"
         let albumArtist = song.displayAlbumArtist.flatMap { $0.isEmpty ? nil : $0 }
         let artist = song.displayArtist.flatMap { $0.isEmpty ? nil : $0 } ?? song.artist ?? albumArtist ?? "Unknown Artist"
+        let effectiveYear = (song.year.flatMap { $0 > 0 ? $0 : nil }) ?? albumYear
         let pathExt = song.path.map { ($0 as NSString).pathExtension }
         let ext = (song.suffix ?? pathExt ?? "mp3").lowercased()
         let duration = Double(song.duration ?? 0)
@@ -578,7 +603,7 @@ nonisolated public struct SubsonicProvider: MediaServerProvider {
             album: album,
             albumArtist: albumArtist,
             genre: song.genre,
-            year: song.year,
+            year: effectiveYear,
             trackNumber: song.track,
             discNumber: song.discNumber,
             duration: duration,
@@ -592,7 +617,7 @@ nonisolated public struct SubsonicProvider: MediaServerProvider {
             relativePath: relativePath,
             metadataSource: .server,
             tagSnapshot: TagSnapshot(title: title, artist: artist, album: album, albumArtist: albumArtist,
-                                     year: song.year, trackNumber: song.track, discNumber: song.discNumber),
+                                     year: effectiveYear, trackNumber: song.track, discNumber: song.discNumber),
             jellyfinItemId: song.id,
             jellyfinAlbumId: "\(sourcePrefix)_\(albumKey)",
             serverCoverArtId: coverArtId,
@@ -656,13 +681,17 @@ nonisolated public struct SubsonicProvider: MediaServerProvider {
     }
 
     public func artworkRequests(imageId: String, size: ArtworkFetchSize, version: String?) -> [URLRequest] {
-        var params = [URLQueryItem(name: "id", value: imageId)]
+        let baseParams = [URLQueryItem(name: "id", value: imageId)]
         if size == .thumbnail {
-            // Navidrome precaches every cover at its UI cover size (UICoverArtSize, default 300) with square=true,
-            // and its web UI lists request exactly that key, so this is served from the resize cache.
-            params += [URLQueryItem(name: "size", value: "300"), URLQueryItem(name: "square", value: "true")]
+            // Try Navidrome's pre-cached 300px square endpoint first, falling back to standard Subsonic size if unsupported.
+            let navidromeParams = baseParams + [URLQueryItem(name: "size", value: "300"), URLQueryItem(name: "square", value: "true")]
+            let fallbackParams = baseParams + [URLQueryItem(name: "size", value: "500")]
+            return [
+                endpointRequest("getCoverArt", navidromeParams, timeout: size.requestTimeout),
+                endpointRequest("getCoverArt", fallbackParams, timeout: size.requestTimeout)
+            ].compactMap { $0 }
         }
-        return [endpointRequest("getCoverArt", params, timeout: size.requestTimeout)].compactMap { $0 }
+        return [endpointRequest("getCoverArt", baseParams, timeout: size.requestTimeout)].compactMap { $0 }
     }
 
     // MARK: Lyrics

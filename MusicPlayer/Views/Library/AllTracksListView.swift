@@ -60,6 +60,7 @@ public struct AllTracksListView: View {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         listBody
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .id("tracksStandaloneTop")
                     }
                     .scrollDismissesKeyboard(.interactively)
@@ -71,6 +72,7 @@ public struct AllTracksListView: View {
                         proxy.scrollTo("tracksStandaloneTop", anchor: .top)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(libraryStore.settings.appTheme.backgroundColor.ignoresSafeArea())
                 .searchable(
                     text: $localSearchQuery,
@@ -194,7 +196,7 @@ public struct AllTracksListView: View {
                                 }
                             },
                             onSelectAlbum: {
-                                if let albumObj = libraryStore.findAlbum(title: track.album, artist: track.artist) {
+                                if let albumObj = libraryStore.findAlbum(for: track) {
                                     selectedAlbumForNavigation = albumObj
                                 }
                             },

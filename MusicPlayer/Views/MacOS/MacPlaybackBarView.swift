@@ -73,7 +73,7 @@ public struct MacPlaybackBarView: View {
         if let track = playerService.currentTrack {
             HStack(spacing: 10) {
                 AlbumArtworkView(
-                    artworkKey: track.artworkKey,
+                    artworkKey: libraryStore.resolvedArtworkKey(for: track),
                     title: track.album,
                     subtitle: track.artist,
                     cornerRadius: 5

@@ -67,6 +67,7 @@ public struct MetadataComparisonListView: View {
                     diffListScrollView
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(appTheme.backgroundColor.ignoresSafeArea())
             .navigationTitle(AppCapitalization.format("METADATA ENRICHMENT", enabled: isCaps))
             .navigationBarTitleDisplayMode(.inline)

@@ -498,8 +498,10 @@ public struct AppSettings: Codable, Sendable {
     public var albumMergeMode: AlbumMergeMode
     /// Sources: HIDE DUPLICATES for server albums (local uses Find Track Tags / autoHideDuplicates).
     public var hideServerAlbumDuplicates: Bool
-    /// Album ids exempt from HIDE DUPLICATES after RETURN from an automatic HIDDEN row.
+    /// Album ids exempt from HIDE DUPLICATES after RETURN from an automatic HIDDEN row (legacy).
     public var hideServerDuplicateExemptAlbumIDs: Set<String>
+    /// Track ids exempt from HIDE DUPLICATES after RETURN from an automatic HIDDEN row.
+    public var hideServerDuplicateExemptTrackIDs: Set<UUID>
 
     /// Feature A: Capitalization toggle (default ON = ALL CAPS, OFF = Title Case UI labels)
     public var isCapitalizationEnabled: Bool
@@ -599,6 +601,7 @@ public struct AppSettings: Codable, Sendable {
         albumMergeMode: AlbumMergeMode = .manually,
         hideServerAlbumDuplicates: Bool = false,
         hideServerDuplicateExemptAlbumIDs: Set<String> = [],
+        hideServerDuplicateExemptTrackIDs: Set<UUID> = [],
         isCapitalizationEnabled: Bool = true,
         customArtistSeparators: [String] = [],
         artistsGridColumnCount: Int? = nil,
@@ -663,6 +666,7 @@ public struct AppSettings: Codable, Sendable {
         self.albumMergeMode = albumMergeMode
         self.hideServerAlbumDuplicates = hideServerAlbumDuplicates
         self.hideServerDuplicateExemptAlbumIDs = hideServerDuplicateExemptAlbumIDs
+        self.hideServerDuplicateExemptTrackIDs = hideServerDuplicateExemptTrackIDs
         self.isCapitalizationEnabled = isCapitalizationEnabled
         self.customArtistSeparators = customArtistSeparators
         self.artistsGridColumnCount = artistsGridColumnCount.flatMap { (2...4).contains($0) ? $0 : nil }
@@ -763,6 +767,7 @@ public struct AppSettings: Codable, Sendable {
         case albumMergeMode
         case hideServerAlbumDuplicates
         case hideServerDuplicateExemptAlbumIDs
+        case hideServerDuplicateExemptTrackIDs
         case isCapitalizationEnabled
         case customArtistSeparators
         case artistsGridColumnCount
@@ -865,6 +870,7 @@ public struct AppSettings: Codable, Sendable {
         self.albumMergeMode = (try? container.decodeIfPresent(AlbumMergeMode.self, forKey: .albumMergeMode)) ?? .manually
         self.hideServerAlbumDuplicates = (try? container.decodeIfPresent(Bool.self, forKey: .hideServerAlbumDuplicates)) ?? false
         self.hideServerDuplicateExemptAlbumIDs = (try? container.decodeIfPresent(Set<String>.self, forKey: .hideServerDuplicateExemptAlbumIDs)) ?? []
+        self.hideServerDuplicateExemptTrackIDs = (try? container.decodeIfPresent(Set<UUID>.self, forKey: .hideServerDuplicateExemptTrackIDs)) ?? []
         self.isCapitalizationEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .isCapitalizationEnabled)) ?? true
         self.customArtistSeparators = (try? container.decodeIfPresent([String].self, forKey: .customArtistSeparators)) ?? []
         if let count = try? container.decodeIfPresent(Int.self, forKey: .artistsGridColumnCount), (2...4).contains(count) {
@@ -946,6 +952,7 @@ public struct AppSettings: Codable, Sendable {
         try container.encode(albumMergeMode, forKey: .albumMergeMode)
         try container.encode(hideServerAlbumDuplicates, forKey: .hideServerAlbumDuplicates)
         try container.encode(hideServerDuplicateExemptAlbumIDs, forKey: .hideServerDuplicateExemptAlbumIDs)
+        try container.encode(hideServerDuplicateExemptTrackIDs, forKey: .hideServerDuplicateExemptTrackIDs)
         try container.encode(isCapitalizationEnabled, forKey: .isCapitalizationEnabled)
         try container.encode(customArtistSeparators, forKey: .customArtistSeparators)
         try container.encodeIfPresent(artistsGridColumnCount, forKey: .artistsGridColumnCount)

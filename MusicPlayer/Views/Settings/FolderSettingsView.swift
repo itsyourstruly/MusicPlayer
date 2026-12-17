@@ -45,6 +45,7 @@ public struct FolderSettingsView: View {
 
     public var body: some View {
         sourcesScrollContent
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(appTheme.backgroundColor.ignoresSafeArea())
             .navigationTitle(AppCapitalization.format("SOURCES", enabled: isCaps))
             .navigationBarTitleDisplayMode(.inline)
@@ -226,6 +227,7 @@ public struct FolderSettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 20)
             .padding(.bottom, 60)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
     }
 
@@ -875,7 +877,7 @@ public struct FolderSettingsView: View {
 
     // MARK: - 6. Cache Management (CLEAR METADATA CACHE & CLEAR ARTWORK CACHE)
     private enum StorageClearTarget: String, CaseIterable, Identifiable, Hashable {
-        case metadata = "LOCAL TRACKS METADATA CACHE"
+        case metadata = "METADATA CACHE"
         case artwork = "ARTWORK CACHE"
         case jellyfinOffline = "SERVER OFFLINE STORAGE"
         case merges = "MERGES"
@@ -993,19 +995,17 @@ public struct FolderSettingsView: View {
             if available.isEmpty {
                 EmptyView()
             } else {
-                HStack(alignment: .center, spacing: 8) {
+                HStack(alignment: .center, spacing: 4) {
                     Text(AppCapitalization.format("CLEAR", enabled: isCaps))
                         .font(.system(size: 13, weight: .bold, design: .monospaced))
                         .foregroundStyle(Color.primary)
-
-                    Spacer(minLength: 8)
+                        .fixedSize(horizontal: true, vertical: false)
 
                     // Same native menu-picker control as Appearance settings (shows up/down chevrons).
                     Picker(selection: $storageTarget) {
                         ForEach(available) { target in
                             Text(AppCapitalization.format(target.rawValue, enabled: isCaps))
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.75)
                                 .tag(target)
                         }
                     } label: {
@@ -1015,11 +1015,13 @@ public struct FolderSettingsView: View {
                     .labelsHidden()
                     .font(.system(size: 13, weight: .bold, design: .monospaced))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.75)
+                    .fixedSize(horizontal: true, vertical: false)
                     .tint(appTheme.accentColor)
                     .onChange(of: storageTarget) { _, _ in
                         HapticFeedback.selectionChanged()
                     }
+
+                    Spacer(minLength: 0)
                 }
 
                 HStack(alignment: .firstTextBaseline) {

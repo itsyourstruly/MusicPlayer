@@ -317,7 +317,7 @@ public struct ArtistDetailView: View {
                                     }
                                 },
                                 onSelectAlbum: {
-                                    if let albumObj = libraryStore.findAlbum(title: track.album, artist: track.artist) {
+                                    if let albumObj = libraryStore.findAlbum(for: track) {
                                         selectedAlbumForNavigation = albumObj
                                     }
                                 },
@@ -332,7 +332,9 @@ public struct ArtistDetailView: View {
             }
             .padding(16)
             .padding(.bottom, 64)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(libraryStore.settings.appTheme.backgroundColor.ignoresSafeArea())
         .navigationTitle(currentArtist.name)
         .navigationBarTitleDisplayMode(.inline)

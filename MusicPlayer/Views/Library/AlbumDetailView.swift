@@ -274,18 +274,29 @@ public struct AlbumDetailView: View {
                                 }
                             }
                             #endif
+                            #if os(iOS)
+                            if libraryStore.isMergedAlbum(activeAlbum) {
+                                Divider()
+                                Button(role: .destructive, action: {
+                                    HapticFeedback.lightImpact()
+                                    mergeCandidateAlbums = []
+                                    lastAutoMergedAlbums = libraryStore.mergedMemberAlbums(for: activeAlbum)
+                                    showingAlbumMergeSheet = true
+                                }) {
+                                    Text(AppCapitalization.format("UNMERGE", enabled: isCaps))
+                                }
+                            }
+                            #else
                             if libraryStore.hasUndoableAlbumMerge(activeAlbum) {
                                 Divider()
                                 Button(role: .destructive, action: {
                                     HapticFeedback.lightImpact()
                                     libraryStore.undoAlbumMerge(for: activeAlbum)
-                                    #if os(iOS)
-                                    refreshMergeSuggestion(for: currentAlbum)
-                                    #endif
                                 }) {
                                     Text(AppCapitalization.format("UNDO MERGE", enabled: isCaps))
                                 }
                             }
+                            #endif
                         } label: {
                             Image(systemName: "music.note")
                                 .font(.system(size: 16, weight: .semibold))
@@ -297,19 +308,61 @@ public struct AlbumDetailView: View {
                     }
 
                     // Tracklist Section (Main canonical tracks)
-                    VStack(alignment: .leading, spacing: 10) {
-                        Text(AppCapitalization.format("TRACKLIST (\(mainTracks.count))", enabled: isCaps))
-                            .font(.system(size: 12, weight: .bold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 2)
+                    let distinctDiscs = Set(mainTracks.map { max(1, $0.discNumber ?? 1) })
+                    let isMultiDisc = distinctDiscs.count > 1
 
+                    VStack(alignment: .leading, spacing: 10) {
                         if mainTracks.isEmpty && altTracks.isEmpty {
+                            Text(AppCapitalization.format("TRACKLIST (\(mainTracks.count))", enabled: isCaps))
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 2)
+
                             EmptyStateView(
                                 title: "NO MATCHING TRACKS",
                                 message: "No tracks in this album match '\(searchQuery)'."
                             )
                             .padding(.top, 16)
+                        } else if isMultiDisc {
+                            let currentTrackID = playerService.currentTrack?.id
+                            let isCurrentPlaying = playerService.playbackStatus.isPlaying
+                            let nextTrackID = playerService.queueBadges.nextTrackID
+                            let playNextSet = playerService.queueBadges.playNextTrackIDs
+                            let isTapToPlayNext = libraryStore.settings.tapToPlayNext
+                            let sections = discSections(from: mainTracks)
+
+                            VStack(alignment: .leading, spacing: 18) {
+                                ForEach(sections) { section in
+                                    VStack(alignment: .leading, spacing: 10) {
+                                        Text(AppCapitalization.format("DISC \(section.discNumber)", enabled: isCaps))
+                                            .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                            .padding(.horizontal, 2)
+
+                                        LazyVStack(spacing: 4) {
+                                            ForEach(Array(section.entries.enumerated()), id: \.element.id) { discLocalIndex, entry in
+                                                albumTrackRow(
+                                                    track: entry.track,
+                                                    indexNumber: discLocalIndex + 1,
+                                                    queue: mainTracks,
+                                                    startIndex: entry.globalIndex,
+                                                    currentTrackID: currentTrackID,
+                                                    isCurrentPlaying: isCurrentPlaying,
+                                                    nextTrackID: nextTrackID,
+                                                    playNextSet: playNextSet,
+                                                    isTapToPlayNext: isTapToPlayNext
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                         } else {
+                            Text(AppCapitalization.format("TRACKLIST (\(mainTracks.count))", enabled: isCaps))
+                                .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 2)
+
                             let currentTrackID = playerService.currentTrack?.id
                             let isCurrentPlaying = playerService.playbackStatus.isPlaying
                             let nextTrackID = playerService.queueBadges.nextTrackID
@@ -318,45 +371,16 @@ public struct AlbumDetailView: View {
 
                             LazyVStack(spacing: 4) {
                                 ForEach(Array(mainTracks.enumerated()), id: \.element.id) { index, track in
-                                    TrackRowView(
+                                    albumTrackRow(
                                         track: track,
                                         indexNumber: index + 1,
-                                        isCurrentTrack: track.id == currentTrackID,
-                                        isPlaying: isCurrentPlaying && track.id == currentTrackID,
-                                        isNextTrack: track.id == nextTrackID,
-                                        isInPlayNext: playNextSet.contains(track.id),
-                                        isTapToPlayNextEnabled: isTapToPlayNext,
-                                        showAlbumSubtitle: false,
-                                        showsArtwork: albumTrackRowShowsArtwork,
-                                        usesClearBackground: albumTrackRowUsesClearBackground,
-                                        onPlay: {
-                                            playerService.play(track: track, inQueue: mainTracks, startIndex: index)
-                                        },
-                                        onPlayNext: {
-                                            playerService.insertPlayNextFront(track: track)
-                                        },
-                                        onQueueNext: {
-                                            playerService.playNext(track: track)
-                                        },
-                                        onAddToQueue: {
-                                            playerService.appendToQueue(track: track)
-                                        },
-                                        onAddToPlaylist: {
-                                            selectedTrackForPlaylist = track
-                                        },
-                                        onShowInfo: {
-                                            selectedTrackForInfo = track
-                                        },
-                                        onSelectArtist: { artistName in
-                                            if let artistObj = libraryStore.findArtist(name: artistName) {
-                                                selectedArtistForNavigation = artistObj
-                                            }
-                                        },
-                                        onSelectAlbum: nil,
-                                        quickAddLibraryStore: libraryStore,
-                                        isSelected: librarySelection?.contains(track.id) ?? false,
-                                        isSelectMode: librarySelection?.isActive ?? false,
-                                        onToggleSelect: librarySelection?.toggler(for: track)
+                                        queue: mainTracks,
+                                        startIndex: index,
+                                        currentTrackID: currentTrackID,
+                                        isCurrentPlaying: isCurrentPlaying,
+                                        nextTrackID: nextTrackID,
+                                        playNextSet: playNextSet,
+                                        isTapToPlayNext: isTapToPlayNext
                                     )
                                 }
                             }
@@ -379,45 +403,16 @@ public struct AlbumDetailView: View {
 
                             LazyVStack(spacing: 4) {
                                 ForEach(Array(altTracks.enumerated()), id: \.element.id) { index, track in
-                                    TrackRowView(
+                                    albumTrackRow(
                                         track: track,
                                         indexNumber: index + 1,
-                                        isCurrentTrack: track.id == currentTrackID,
-                                        isPlaying: isCurrentPlaying && track.id == currentTrackID,
-                                        isNextTrack: track.id == nextTrackID,
-                                        isInPlayNext: playNextSet.contains(track.id),
-                                        isTapToPlayNextEnabled: isTapToPlayNext,
-                                        showAlbumSubtitle: false,
-                                        showsArtwork: albumTrackRowShowsArtwork,
-                                        usesClearBackground: albumTrackRowUsesClearBackground,
-                                        onPlay: {
-                                            playerService.play(track: track, inQueue: altTracks, startIndex: index)
-                                        },
-                                        onPlayNext: {
-                                            playerService.insertPlayNextFront(track: track)
-                                        },
-                                        onQueueNext: {
-                                            playerService.playNext(track: track)
-                                        },
-                                        onAddToQueue: {
-                                            playerService.appendToQueue(track: track)
-                                        },
-                                        onAddToPlaylist: {
-                                            selectedTrackForPlaylist = track
-                                        },
-                                        onShowInfo: {
-                                            selectedTrackForInfo = track
-                                        },
-                                        onSelectArtist: { artistName in
-                                            if let artistObj = libraryStore.findArtist(name: artistName) {
-                                                selectedArtistForNavigation = artistObj
-                                            }
-                                        },
-                                        onSelectAlbum: nil,
-                                        quickAddLibraryStore: libraryStore,
-                                        isSelected: librarySelection?.contains(track.id) ?? false,
-                                        isSelectMode: librarySelection?.isActive ?? false,
-                                        onToggleSelect: librarySelection?.toggler(for: track)
+                                        queue: altTracks,
+                                        startIndex: index,
+                                        currentTrackID: currentTrackID,
+                                        isCurrentPlaying: isCurrentPlaying,
+                                        nextTrackID: nextTrackID,
+                                        playNextSet: playNextSet,
+                                        isTapToPlayNext: isTapToPlayNext
                                     )
                                 }
                             }
@@ -428,7 +423,9 @@ public struct AlbumDetailView: View {
                 .padding(.horizontal, 16)
                 .padding(.vertical, 12)
                 .padding(.bottom, 64)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .dismissKeyboardOnDrag()
             #if os(iOS)
             // Track scrolling (including the drag that pulls the keyboard down) so hiding the keyboard keeps search open
@@ -438,6 +435,7 @@ public struct AlbumDetailView: View {
             }
             #endif
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         #if os(iOS)
         .background {
             PlayerBackgroundView(
@@ -548,19 +546,26 @@ public struct AlbumDetailView: View {
         }
         .task(id: activeAlbum.id) {
             refreshMergeSuggestion(for: activeAlbum)
-            if libraryStore.settings.hideServerAlbumDuplicates {
-                libraryStore.hideVisibleServerDuplicateTracks(among: activeAlbum.tracks)
-            }
-        }
-        .onChange(of: libraryStore.settings.hideServerAlbumDuplicates) { _, enabled in
-            if enabled {
-                libraryStore.hideVisibleServerDuplicateTracks(among: currentAlbum.tracks)
-            }
         }
         .onChange(of: libraryStore.albums.count) { _, _ in
             refreshMergeSuggestion(for: currentAlbum)
         }
         #endif
+        .task(id: "\(activeAlbum.id)|\(activeAlbum.tracks.count)") {
+            if libraryStore.settings.hideServerAlbumDuplicates {
+                libraryStore.hideVisibleServerDuplicateTracks(among: currentAlbum.tracks, normalizeEditionTitles: true)
+            }
+        }
+        .onChange(of: currentAlbum.tracks.map(\.id)) { _, _ in
+            if libraryStore.settings.hideServerAlbumDuplicates {
+                libraryStore.hideVisibleServerDuplicateTracks(among: currentAlbum.tracks, normalizeEditionTitles: true)
+            }
+        }
+        .onChange(of: libraryStore.settings.hideServerAlbumDuplicates) { _, enabled in
+            if enabled {
+                libraryStore.hideVisibleServerDuplicateTracks(among: currentAlbum.tracks, normalizeEditionTitles: true)
+            }
+        }
         .navigationDestination(item: $selectedArtistForNavigation) { artist in
             ArtistDetailView(artist: artist, libraryStore: libraryStore, playerService: playerService)
         }
@@ -689,6 +694,7 @@ public struct AlbumDetailView: View {
                                         lastAutoMergedAlbums.removeAll { $0.id == candidateID }
                                         if lastAutoMergedAlbums.isEmpty {
                                             showMergedToastPill = false
+                                            showingAlbumMergeSheet = false
                                         }
                                     }
                                     Task { @MainActor in
@@ -764,6 +770,7 @@ public struct AlbumDetailView: View {
                                 withAnimation(.easeOut(duration: 0.2)) {
                                     lastAutoMergedAlbums.removeAll()
                                     showMergedToastPill = false
+                                    showingAlbumMergeSheet = false
                                 }
                                 Task { @MainActor in
                                     libraryStore.unmergeAlbums(ids: candidateIDs, from: currentAlbum)
@@ -796,6 +803,83 @@ public struct AlbumDetailView: View {
     #endif
 
 
+    private struct DiscTrackEntry: Identifiable {
+        let globalIndex: Int
+        let track: Track
+        var id: UUID { track.id }
+    }
+
+    private struct DiscSection: Identifiable {
+        let discNumber: Int
+        let entries: [DiscTrackEntry]
+        var id: Int { discNumber }
+    }
+
+    private func discSections(from mainTracks: [Track]) -> [DiscSection] {
+        var grouped: [Int: [DiscTrackEntry]] = [:]
+        for (index, track) in mainTracks.enumerated() {
+            let disc = max(1, track.discNumber ?? 1)
+            grouped[disc, default: []].append(DiscTrackEntry(globalIndex: index, track: track))
+        }
+        return grouped.keys.sorted().map { disc in
+            DiscSection(discNumber: disc, entries: grouped[disc] ?? [])
+        }
+    }
+
+    @ViewBuilder
+    private func albumTrackRow(
+        track: Track,
+        indexNumber: Int,
+        queue: [Track],
+        startIndex: Int,
+        currentTrackID: UUID?,
+        isCurrentPlaying: Bool,
+        nextTrackID: UUID?,
+        playNextSet: Set<UUID>,
+        isTapToPlayNext: Bool
+    ) -> some View {
+        TrackRowView(
+            track: track,
+            indexNumber: indexNumber,
+            isCurrentTrack: track.id == currentTrackID,
+            isPlaying: isCurrentPlaying && track.id == currentTrackID,
+            isNextTrack: track.id == nextTrackID,
+            isInPlayNext: playNextSet.contains(track.id),
+            isTapToPlayNextEnabled: isTapToPlayNext,
+            showAlbumSubtitle: false,
+            showsArtwork: albumTrackRowShowsArtwork,
+            usesClearBackground: albumTrackRowUsesClearBackground,
+            onPlay: {
+                playerService.play(track: track, inQueue: queue, startIndex: startIndex)
+            },
+            onPlayNext: {
+                playerService.insertPlayNextFront(track: track)
+            },
+            onQueueNext: {
+                playerService.playNext(track: track)
+            },
+            onAddToQueue: {
+                playerService.appendToQueue(track: track)
+            },
+            onAddToPlaylist: {
+                selectedTrackForPlaylist = track
+            },
+            onShowInfo: {
+                selectedTrackForInfo = track
+            },
+            onSelectArtist: { artistName in
+                if let artistObj = libraryStore.findArtist(name: artistName) {
+                    selectedArtistForNavigation = artistObj
+                }
+            },
+            onSelectAlbum: nil,
+            quickAddLibraryStore: libraryStore,
+            isSelected: librarySelection?.contains(track.id) ?? false,
+            isSelectMode: librarySelection?.isActive ?? false,
+            onToggleSelect: librarySelection?.toggler(for: track)
+        )
+    }
+
     // Playlist picker sheet
     private func playlistPickerSheet(for albumTracks: [Track]) -> some View {
         PlaylistPickerSheet(libraryStore: libraryStore, previewArtworkKey: albumTracks.lazy.compactMap(\.artworkKey).first) { playlist in
@@ -826,34 +910,23 @@ public struct AlbumDetailView: View {
     private func headerView(for activeAlbum: Album) -> some View {
         HStack(alignment: .top, spacing: 16) {
             let isMerged = libraryStore.isMergedAlbum(activeAlbum)
-            if isMerged {
-                Button {
-                    HapticFeedback.lightImpact()
-                    showingArtworkSelectionSheet = true
-                } label: {
-                    AlbumArtworkView(
-                        artworkKey: activeAlbum.artworkKey,
-                        title: activeAlbum.title,
-                        subtitle: activeAlbum.artist,
-                        cornerRadius: 10,
-                        targetDimension: 600
-                    )
-                    .frame(width: 124, height: 124)
-                    .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 4)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-            } else {
-                AlbumArtworkView(
-                    artworkKey: activeAlbum.artworkKey,
-                    title: activeAlbum.title,
-                    subtitle: activeAlbum.artist,
-                    cornerRadius: 10,
-                    targetDimension: 600
-                )
-                .frame(width: 124, height: 124)
-                .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 4)
+            // Keep one un-dimmed AlbumArtworkView instance so auto-merging never tears down or fades the cover.
+            AlbumArtworkView(
+                artworkKey: activeAlbum.artworkKey,
+                title: activeAlbum.title,
+                subtitle: activeAlbum.artist,
+                cornerRadius: 10,
+                targetDimension: 600
+            )
+            .frame(width: 124, height: 124)
+            .shadow(color: Color.black.opacity(0.12), radius: 8, x: 0, y: 4)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                guard isMerged else { return }
+                HapticFeedback.lightImpact()
+                showingArtworkSelectionSheet = true
             }
+            .accessibilityAddTraits(isMerged ? .isButton : [])
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(activeAlbum.title)

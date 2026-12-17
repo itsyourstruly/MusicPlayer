@@ -524,11 +524,22 @@ public enum TrackMetadataExtractor: Sendable {
         return true
     }
 
+    private static let genericTitleRegex: NSRegularExpression? = {
+        try? NSRegularExpression(
+            pattern: #"^(?:track|audiotrack|audio\s+track|untitled)(?:[\s._-]*\d+)?$"#,
+            options: [.caseInsensitive]
+        )
+    }()
+
     private static func isGenericTitle(_ title: String) -> Bool {
         let lower = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if lower.isEmpty { return true }
-        if lower.hasPrefix("track") || lower.hasPrefix("audiotrack") || lower.hasPrefix("untitled") || lower == "unknown title" {
+        if lower == "unknown" || lower == "unknown title" || lower == "untitled" || lower == "track" || lower == "audiotrack" {
             return true
+        }
+        if let regex = genericTitleRegex {
+            let range = NSRange(location: 0, length: (lower as NSString).length)
+            return regex.firstMatch(in: lower, options: [], range: range) != nil
         }
         return false
     }

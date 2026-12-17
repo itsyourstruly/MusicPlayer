@@ -142,7 +142,9 @@ public struct ServerSignInSheet: View {
                 }
                 .padding(.horizontal, 20)
                 .padding(.vertical, 20)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(appTheme.backgroundColor.ignoresSafeArea())
             .task(id: trimmedURL) {
                 // Debounced background probe while typing (auto mode only).

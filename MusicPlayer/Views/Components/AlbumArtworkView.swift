@@ -25,6 +25,7 @@ public struct AlbumArtworkView: View {
     public var artistImage: ServerArtistImage? = nil
 
     @State private var loadedImage: Image?
+    @State private var loadedArtworkKey: String?
     @State private var artistPhoto: Image?
     /// Rendered side length in points (measured), so thumbnails decode at the size actually displayed.
     @State private var renderedSide: CGFloat = 0
@@ -65,6 +66,7 @@ public struct AlbumArtworkView: View {
                 #elseif canImport(AppKit)
                 _loadedImage = State(initialValue: Image(nsImage: cached))
                 #endif
+                _loadedArtworkKey = State(initialValue: key)
             } else if (isOriginalResolution || targetDimension >= 1200),
                       let thumb = ArtworkCacheService.shared.cachedImage(key: key, maxDimension: 160) {
                 #if canImport(UIKit)
@@ -72,11 +74,14 @@ public struct AlbumArtworkView: View {
                 #elseif canImport(AppKit)
                 _loadedImage = State(initialValue: Image(nsImage: thumb))
                 #endif
+                _loadedArtworkKey = State(initialValue: key)
             } else {
                 _loadedImage = State(initialValue: nil)
+                _loadedArtworkKey = State(initialValue: nil)
             }
         } else {
             _loadedImage = State(initialValue: nil)
+            _loadedArtworkKey = State(initialValue: nil)
         }
     }
 
@@ -202,8 +207,11 @@ public struct AlbumArtworkView: View {
     private func loadArtwork() async {
         guard let key = artworkKey, !key.isEmpty else {
             if loadedImage != nil { loadedImage = nil }
+            loadedArtworkKey = nil
             return
         }
+
+        let keyChanged = loadedArtworkKey != key
 
         // Pick the bucket after layout: wait (a few frames at most) for the measured size instead of decoding at a
         // guessed size; the size change itself does not restart this task.
@@ -223,18 +231,23 @@ public struct AlbumArtworkView: View {
             #elseif canImport(AppKit)
             self.loadedImage = Image(nsImage: cached)
             #endif
+            self.loadedArtworkKey = key
             return
         }
 
-        // If full resolution is requested and no image is shown yet, display thumbnail as interim state
-        if (isOriginalResolution || targetDimension >= 1200) && loadedImage == nil {
-            if let thumb = ArtworkCacheService.shared.cachedImage(key: key, maxDimension: 160) {
-                #if canImport(UIKit)
-                self.loadedImage = Image(uiImage: thumb)
-                #elseif canImport(AppKit)
-                self.loadedImage = Image(nsImage: thumb)
-                #endif
-            }
+        // If full resolution is requested and no image for this key is shown yet, display thumbnail as interim state
+        if (isOriginalResolution || targetDimension >= 1200) && (loadedImage == nil || keyChanged),
+           let thumb = ArtworkCacheService.shared.cachedImage(key: key, maxDimension: 160) {
+            #if canImport(UIKit)
+            self.loadedImage = Image(uiImage: thumb)
+            #elseif canImport(AppKit)
+            self.loadedImage = Image(nsImage: thumb)
+            #endif
+            self.loadedArtworkKey = key
+        } else if keyChanged && loadedImage != nil {
+            // Never keep a previous track/album's artwork on screen while a different key loads.
+            self.loadedImage = nil
+            self.loadedArtworkKey = nil
         }
 
         // Load full native quality decoded artwork from cache / remote
@@ -247,10 +260,12 @@ public struct AlbumArtworkView: View {
             #elseif canImport(AppKit)
             let img = Image(nsImage: platformImg)
             #endif
+            self.loadedArtworkKey = key
             withAnimation(.easeIn(duration: 0.15)) {
                 self.loadedImage = img
             }
-        } else if loadedImage == nil {
+        } else {
+            self.loadedArtworkKey = nil
             self.loadedImage = nil
         }
     }

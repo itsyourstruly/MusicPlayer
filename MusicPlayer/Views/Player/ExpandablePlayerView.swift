@@ -322,10 +322,10 @@ public struct ExpandablePlayerView: View {
                 }
             }
             // Async lifecycle task
-            .task(id: track.artworkKey) {
+            .task(id: libraryStore.resolvedArtworkKey(for: track)) {
                 // New palette
                 let newPalette = await ArtworkColorExtractor.shared.extractPrimaryColor(
-                    for: track.artworkKey,
+                    for: libraryStore.resolvedArtworkKey(for: track),
                     fallback: Color(red: 0.16, green: 0.16, blue: 0.18)
                 )
                 withAnimation(.easeInOut(duration: 0.65)) {
@@ -383,7 +383,7 @@ public struct ExpandablePlayerView: View {
 
     // Playlist picker sheet
     private func playlistPickerSheet(for track: Track) -> some View {
-        PlaylistPickerSheet(libraryStore: libraryStore, previewArtworkKey: track.artworkKey) { playlist in
+        PlaylistPickerSheet(libraryStore: libraryStore, previewArtworkKey: libraryStore.resolvedArtworkKey(for: track)) { playlist in
             HapticFeedback.notificationSuccess()
             libraryStore.addTrack(track, toPlaylistID: playlist.id)
             showingPlaylistPicker = false
@@ -693,7 +693,7 @@ private struct MorphingPlayerCard: View, Animatable {
                 ZStack {
                     if !isArtworkFlipped {
                         AlbumArtworkView(
-                            artworkKey: track.artworkKey,
+                            artworkKey: libraryStore.resolvedArtworkKey(for: track),
                             title: track.album,
                             subtitle: track.artist,
                             cornerRadius: currentArtworkCorner,
@@ -1156,7 +1156,7 @@ private struct MorphingPlayerCard: View, Animatable {
                         style: style,
                         appTheme: appTheme,
                         primaryColor: palette.primaryColor,
-                        artworkKey: track.artworkKey,
+                        artworkKey: libraryStore.resolvedArtworkKey(for: track),
                         cornerRadius: 0,
                         overlayOpacity: 0.50
                     )

@@ -368,7 +368,7 @@ public struct AudioScannerService: Sendable {
                     nextIndex += 1
                     group.addTask(priority: .userInitiated) {
                         if scanMethod == .folderHierarchy {
-                            return await FolderHierarchyScanner.shared.parseAudioTrack(at: fileStat.url, rootFolderURL: folderURL, knownStat: fileStat, artworkDeduplicator: artworkDeduplicator)
+                            return await FolderHierarchyScanner.shared.parseAudioTrack(at: fileStat.url, rootFolderURL: folderURL, folderID: folderID, knownStat: fileStat, artworkDeduplicator: artworkDeduplicator)
                         } else {
                             return await self.parseAudioTrack(at: fileStat.url, folderID: folderID, rootFolderURL: folderURL, knownStat: fileStat, artworkDeduplicator: artworkDeduplicator)
                         }
@@ -390,7 +390,7 @@ public struct AudioScannerService: Sendable {
                         nextIndex += 1
                         group.addTask(priority: .userInitiated) {
                             if scanMethod == .folderHierarchy {
-                                return await FolderHierarchyScanner.shared.parseAudioTrack(at: fileStat.url, rootFolderURL: folderURL, knownStat: fileStat, artworkDeduplicator: artworkDeduplicator)
+                                return await FolderHierarchyScanner.shared.parseAudioTrack(at: fileStat.url, rootFolderURL: folderURL, folderID: folderID, knownStat: fileStat, artworkDeduplicator: artworkDeduplicator)
                             } else {
                                 return await self.parseAudioTrack(at: fileStat.url, folderID: folderID, rootFolderURL: folderURL, knownStat: fileStat, artworkDeduplicator: artworkDeduplicator)
                             }
@@ -491,8 +491,25 @@ public struct AudioScannerService: Sendable {
         // MARK: - 1. Pure-Swift In-Process Direct Binary Metadata Extraction (<0.2ms per file)
         var parsedMeta = FastAudioMetadataReader.readMetadata(for: url, knownFileSize: fileSizeBytes > 0 ? fileSizeBytes : nil)
 
-        // 2. Fallback to AVURLAsset ONLY if binary reader returned nil (unsupported container) or duration could not be determined
-        if parsedMeta == nil || (parsedMeta?.duration ?? 0) <= 0 {
+        // 2. Fallback to AVURLAsset if binary reader returned nil, duration/container failed, or core tags are missing despite embedded headers
+        let needsAVAssetFallback: Bool = {
+            guard let pm = parsedMeta else { return true }
+            if pm.duration <= 0 || pm.needsAVAssetFallback { return true }
+            let missingAlbum = isGenericAlbum(pm.album ?? "")
+            let missingArtist = isGenericArtist(pm.artist ?? "")
+            let missingTitle = isGenericTitle(pm.title ?? "")
+            if pm.hasEmbeddedMetadataContainer && (missingAlbum || missingArtist) {
+                return true
+            }
+            let ext = url.pathExtension.lowercased()
+            if ["m4a", "mp4", "m4b", "m4p", "alac", "wav", "wave", "aiff", "aif", "aifc"].contains(ext)
+                && missingAlbum && missingArtist && missingTitle {
+                return true
+            }
+            return false
+        }()
+
+        if needsAVAssetFallback {
             let asset = AVURLAsset(url: url, options: [AVURLAssetPreferPreciseDurationAndTimingKey: false])
             var durationSeconds: TimeInterval = 0
             var allMetadata: [AVMetadataItem] = []
@@ -514,60 +531,113 @@ public struct AudioScannerService: Sendable {
                 let idLower = item.identifier?.rawValue.lowercased() ?? ""
 
                 // 1. Title
-                if fallback.title == nil {
+                let isTitleNoise = idLower.contains("sort") || idLower.contains("subtitle") || keyLower == "sonm" || keyLower == "tsot"
+                if fallback.title == nil && !isTitleNoise {
                     let isTitleKey = commonKey == .commonKeyTitle
                         || keyLower == "tit2" || keyLower == "tt2" || keyLower == "©nam" || keyLower == "title"
-                        || idLower.contains("tit2") || idLower.contains("title")
+                        || idLower.contains("tit2") || idLower.contains("%a9nam") || idLower.contains("quicktime.title")
+                        || idLower.hasSuffix("/title")
                     if isTitleKey {
                         fallback.title = await extractString(from: item)
                     }
                 }
 
-                // 2. Artist (Lead Performer)
-                let isArtistKey = commonKey == .commonKeyArtist
-                    || keyLower == "tpe1" || keyLower == "tp1" || keyLower == "©art" || keyLower == "artist"
-                    || idLower.contains("tpe1") || idLower.contains("artist")
-                if fallback.artist == nil && isArtistKey {
-                    fallback.artist = await extractString(from: item)
-                }
-
-                // 3. Author (fallback only if artist is nil)
-                let isAuthorKey = commonKey == .commonKeyAuthor
-                    || keyLower == "iaut" || keyLower == "auth" || keyLower == "author" || keyLower == "©aut"
-                    || idLower.contains("author")
-                if fallback.author == nil && isAuthorKey {
-                    fallback.author = await extractString(from: item)
-                }
-
-                // 4. Album Artist
-                let isAlbumArtistKey = keyLower == "tpe2" || keyLower == "tp2" || keyLower == "aart"
-                    || keyLower == "albumartist" || keyLower == "album_artist" || keyLower == "band"
-                    || idLower.contains("albumartist") || idLower.contains("aart")
+                // 2. Album Artist (check before Artist so "albumartist" is never misread as track artist)
+                let isAlbumArtistNoise = idLower.contains("sort") || keyLower == "soaa" || keyLower == "tso2"
+                let isAlbumArtistKey = !isAlbumArtistNoise && (
+                    keyLower == "tpe2" || keyLower == "tp2" || keyLower == "aart"
+                    || keyLower == "albumartist" || keyLower == "album_artist" || keyLower == "album artist" || keyLower == "band"
+                    || idLower.contains("albumartist") || idLower.contains("aart") || idLower.contains("tpe2")
+                )
                 if fallback.albumArtist == nil && isAlbumArtistKey {
                     fallback.albumArtist = await extractString(from: item)
                 }
 
-                // 5. Album Name (never match albumartist)
-                if fallback.album == nil && !isAlbumArtistKey {
+                // 3. Artist (Lead Performer)
+                let isArtistNoise = isAlbumArtistKey || idLower.contains("sort") || idLower.contains("artistid") || idLower.contains("artist_id")
+                    || idLower.contains("url") || idLower.contains("webpage") || idLower.contains("artwork") || keyLower == "soar" || keyLower == "tsop"
+                let isArtistKey = !isArtistNoise && (
+                    commonKey == .commonKeyArtist
+                    || keyLower == "tpe1" || keyLower == "tp1" || keyLower == "©art" || keyLower == "artist"
+                    || idLower.contains("tpe1") || idLower.contains("%a9art") || idLower.contains("quicktime.artist")
+                    || idLower.hasSuffix("/artist")
+                )
+                if fallback.artist == nil && isArtistKey {
+                    fallback.artist = await extractString(from: item)
+                }
+
+                // 4. Author (fallback only if artist is nil)
+                let isAuthorKey = commonKey == .commonKeyAuthor
+                    || keyLower == "iaut" || keyLower == "auth" || keyLower == "author" || keyLower == "©aut"
+                    || idLower.contains("author") || idLower.contains("%a9aut")
+                if fallback.author == nil && isAuthorKey {
+                    fallback.author = await extractString(from: item)
+                }
+
+                // 5. Album Name (never match albumartist, sort, id, gain, type, status, credit)
+                let isAlbumNoise = isAlbumArtistKey || idLower.contains("sort") || idLower.contains("albumid") || idLower.contains("album_id")
+                    || idLower.contains("gain") || idLower.contains("peak") || idLower.contains("type") || idLower.contains("status")
+                    || idLower.contains("credit") || keyLower == "soal" || keyLower == "tsoa"
+                if fallback.album == nil && !isAlbumNoise {
                     let isAlbumKey = commonKey == .commonKeyAlbumName
                         || keyLower == "talb" || keyLower == "tal" || keyLower == "©alb" || keyLower == "album"
-                        || idLower.contains("talb") || idLower.contains("album")
+                        || idLower.contains("talb") || idLower.contains("%a9alb") || idLower.contains("quicktime.album")
+                        || idLower.hasSuffix("/album") || idLower.contains("albumname")
                     if isAlbumKey {
                         fallback.album = await extractString(from: item)
                     }
                 }
 
-                // 6. Year
-                if fallback.year == nil {
-                    if let str = await extractString(from: item) {
-                        let digits = str.filter { $0.isNumber }
-                        if digits.count >= 4, let y = Int(digits.prefix(4)), y >= 1900, y <= 2099 {
-                            fallback.year = y
-                        }
+                // 6. Year (strictly from date/year keys so titles/numbers never masquerade as years)
+                let isYearKey = commonKey == .commonKeyCreationDate
+                    || keyLower == "tyer" || keyLower == "tye" || keyLower == "tdrc"
+                    || keyLower == "tdat" || keyLower == "tory" || keyLower == "tdor"
+                    || keyLower == "©day" || keyLower == "year" || keyLower == "date"
+                    || idLower.contains("creationdate") || idLower.contains("tyer")
+                    || idLower.contains("tdrc") || idLower.contains("©day") || idLower.contains("%a9day")
+                if fallback.year == nil && isYearKey {
+                    if let str = await extractString(from: item),
+                       let y = MetadataSanitizer.extract4DigitYear(from: str) {
+                        fallback.year = y
                     }
                 }
 
-                // 7. Artwork (never match "art" / artist)
+                // 7. Composer
+                let isComposerKey = keyLower == "tcom" || keyLower == "tcm" || keyLower == "©wrt" || keyLower == "composer"
+                    || idLower.contains("composer") || idLower.contains("tcom") || idLower.contains("©wrt") || idLower.contains("%a9wrt")
+                if fallback.composer == nil && isComposerKey {
+                    fallback.composer = await extractString(from: item)
+                }
+
+                // 8. Genre
+                let isGenreKey = commonKey == .commonKeyType
+                    || keyLower == "tcon" || keyLower == "tco" || keyLower == "©gen" || keyLower == "gnre" || keyLower == "genre"
+                    || idLower.contains("genre") || idLower.contains("tcon") || idLower.contains("©gen") || idLower.contains("%a9gen")
+                if fallback.genre == nil && isGenreKey {
+                    fallback.genre = await extractString(from: item)
+                }
+
+                // 9. Track Number
+                let isTrackKey = keyLower == "trck" || keyLower == "trk" || keyLower == "trkn"
+                    || keyLower == "tracknumber" || keyLower == "track"
+                    || idLower.contains("tracknumber") || idLower.contains("trkn") || idLower.contains("trck")
+                if fallback.trackNumber == nil && isTrackKey {
+                    let pair = await extractNumberAndTotal(from: item)
+                    if let num = pair.0 { fallback.trackNumber = num }
+                    if fallback.totalTracks == nil, let total = pair.1 { fallback.totalTracks = total }
+                }
+
+                // 10. Disc Number
+                let isDiscKey = keyLower == "tpos" || keyLower == "tpa" || keyLower == "disk"
+                    || keyLower == "discnumber" || keyLower == "disc"
+                    || idLower.contains("discnumber") || idLower.contains("disk") || idLower.contains("tpos")
+                if fallback.discNumber == nil && isDiscKey {
+                    let pair = await extractNumberAndTotal(from: item)
+                    if let num = pair.0 { fallback.discNumber = num }
+                    if fallback.discTotal == nil, let total = pair.1 { fallback.discTotal = total }
+                }
+
+                // 11. Artwork (never match "art" / artist)
                 let isArtworkKey = commonKey == .commonKeyArtwork
                     || keyLower == "covr" || keyLower == "apic" || keyLower == "artwork" || keyLower == "cover"
                     || idLower.contains("artwork") || idLower.contains("covr") || idLower.contains("apic")
@@ -575,9 +645,9 @@ public struct AudioScannerService: Sendable {
                     fallback.artworkData = await extractArtwork(from: item)
                 }
 
-                // 8. Lyrics
+                // 12. Lyrics
                 if fallback.lyrics == nil {
-                    if keyLower.contains("lyr") || keyLower.contains("uslt") || keyLower.contains("sylt") || idLower.contains("lyr") {
+                    if keyLower.contains("lyr") || keyLower.contains("uslt") || keyLower.contains("sylt") || idLower.contains("lyr") || idLower.contains("%a9lyr") {
                         fallback.lyrics = await extractString(from: item)
                     } else if let str = await extractString(from: item), str.count > 50, (str.contains("\n") || str.contains("\r") || str.contains("[0")) {
                         fallback.lyrics = str
@@ -605,6 +675,33 @@ public struct AudioScannerService: Sendable {
                 }
                 if (existing.albumArtist == nil || isGenericArtist(existing.albumArtist ?? "")) && fallback.albumArtist != nil {
                     existing.albumArtist = fallback.albumArtist
+                }
+                if (existing.composer ?? "").isEmpty, let comp = fallback.composer, !comp.isEmpty {
+                    existing.composer = comp
+                }
+                if (existing.performer ?? "").isEmpty, let perf = fallback.performer, !perf.isEmpty {
+                    existing.performer = perf
+                }
+                if (existing.genre ?? "").isEmpty, let genre = fallback.genre, !genre.isEmpty {
+                    existing.genre = genre
+                }
+                if (existing.year ?? 0) <= 0, let year = fallback.year, year > 0 {
+                    existing.year = year
+                }
+                if (existing.trackNumber ?? 0) <= 0, let trackNum = fallback.trackNumber, trackNum > 0 {
+                    existing.trackNumber = trackNum
+                }
+                if (existing.totalTracks ?? 0) <= 0, let total = fallback.totalTracks, total > 0 {
+                    existing.totalTracks = total
+                }
+                if (existing.discNumber ?? 0) <= 0, let discNum = fallback.discNumber, discNum > 0 {
+                    existing.discNumber = discNum
+                }
+                if (existing.discTotal ?? 0) <= 0, let discTotal = fallback.discTotal, discTotal > 0 {
+                    existing.discTotal = discTotal
+                }
+                if (existing.lyrics ?? "").isEmpty, let lyrics = fallback.lyrics, !lyrics.isEmpty {
+                    existing.lyrics = lyrics
                 }
                 if existing.artworkData == nil && fallback.artworkData != nil {
                     existing.artworkData = fallback.artworkData
@@ -647,6 +744,9 @@ public struct AudioScannerService: Sendable {
             if let a = meta.author?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty, !isGenericArtist(a) {
                 return a
             }
+            if let a = meta.performer?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty, !isGenericArtist(a) {
+                return a
+            }
             return nil
         }()
 
@@ -685,8 +785,15 @@ public struct AudioScannerService: Sendable {
             artworkData = findFolderArtwork(for: url)
         }
         if let art = artworkData, !art.isEmpty {
-            if finalArtist != "Unknown Artist" || finalAlbum != "Unknown Album" {
-                artworkKey = ArtworkCacheService.albumArtworkKey(artist: finalArtist, album: finalAlbum)
+            let artArtist: String = {
+                if let aa = meta.albumArtist?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !aa.isEmpty, !isGenericArtist(aa) {
+                    return aa
+                }
+                return finalArtist
+            }()
+            if artArtist != "Unknown Artist" || finalAlbum != "Unknown Album" {
+                artworkKey = ArtworkCacheService.albumArtworkKey(artist: artArtist, album: finalAlbum)
             } else {
                 let parentFolderName = url.deletingLastPathComponent().lastPathComponent.lowercased()
                 artworkKey = "album_art_dir_\(parentFolderName)"
@@ -738,11 +845,14 @@ public struct AudioScannerService: Sendable {
             artist: finalArtist,
             album: finalAlbum,
             albumArtist: meta.albumArtist,
+            composer: meta.composer,
+            performer: meta.performer,
             genre: meta.genre,
             year: finalYear,
             trackNumber: finalTrackNumber,
             totalTracks: meta.totalTracks,
             discNumber: finalDiscNumber,
+            discTotal: meta.discTotal,
             duration: meta.duration,
             url: url,
             artworkKey: artworkKey,
@@ -796,6 +906,24 @@ public struct AudioScannerService: Sendable {
         return nil
     }
 
+    // Extract track/disc number and optional total ("X/Y")
+    private func extractNumberAndTotal(from item: AVMetadataItem) async -> (Int?, Int?) {
+        if let data = try? await item.load(.dataValue), (data.count == 6 || data.count == 8), data[0] == 0 && data[1] == 0 {
+            let number = (Int(data[2]) << 8) | Int(data[3])
+            let total = (Int(data[4]) << 8) | Int(data[5])
+            if number > 0 || total > 0 {
+                return (number > 0 ? number : nil, total > 0 ? total : nil)
+            }
+        }
+        if let str = await extractString(from: item), str.contains("/") {
+            let parts = str.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: false)
+            let number = Int(parts[0].trimmingCharacters(in: .whitespaces))
+            let total = parts.count > 1 ? Int(parts[1].trimmingCharacters(in: .whitespaces)) : nil
+            return (number.flatMap { $0 > 0 ? $0 : nil }, total.flatMap { $0 > 0 ? $0 : nil })
+        }
+        return (await extractNumber(from: item), nil)
+    }
+
     // Extract artwork
     private func extractArtwork(from item: AVMetadataItem) async -> Data? {
         if let data = try? await item.load(.dataValue), !data.isEmpty {
@@ -818,13 +946,23 @@ public struct AudioScannerService: Sendable {
         return (extracted.trackNumber, extracted.artist, extracted.cleanTitle)
     }
 
+    private static let genericTitleRegex: NSRegularExpression? = {
+        try? NSRegularExpression(
+            pattern: #"^(?:track|audiotrack|audio\s+track|untitled)(?:[\s._-]*\d+)?$"#,
+            options: [.caseInsensitive]
+        )
+    }()
+
     // Is generic title
     private func isGenericTitle(_ title: String) -> Bool {
-        // Lower
         let lower = title.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if lower.isEmpty { return true }
-        if lower.hasPrefix("track") || lower.hasPrefix("audiotrack") || lower.hasPrefix("untitled") || lower == "unknown title" {
+        if lower == "unknown" || lower == "unknown title" || lower == "untitled" || lower == "track" || lower == "audiotrack" {
             return true
+        }
+        if let regex = Self.genericTitleRegex {
+            let range = NSRange(location: 0, length: (lower as NSString).length)
+            return regex.firstMatch(in: lower, options: [], range: range) != nil
         }
         return false
     }
@@ -952,6 +1090,17 @@ public extension AVMetadataItem {
         if let str = key as? String {
             return str
         } else if let num = key as? NSNumber {
+            let code = num.uint32Value
+            let bytes: [UInt8] = [
+                UInt8((code >> 24) & 0xFF),
+                UInt8((code >> 16) & 0xFF),
+                UInt8((code >> 8) & 0xFF),
+                UInt8(code & 0xFF)
+            ]
+            if bytes.allSatisfy({ $0 >= 0x20 }),
+               let fourCC = String(bytes: bytes, encoding: .isoLatin1) {
+                return fourCC
+            }
             return num.stringValue
         }
         return nil

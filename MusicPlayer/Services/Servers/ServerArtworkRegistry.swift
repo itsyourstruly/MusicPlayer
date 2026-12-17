@@ -170,6 +170,16 @@ nonisolated public final class ServerArtworkRegistry: @unchecked Sendable {
                     // Any other answer means the server is serving again (closes a back-off episode).
                     if http != nil { await ServerArtworkGate.shared.recordSuccess(serverID) }
                     if (200...299).contains(status), !data.isEmpty {
+                        // Guard against Subsonic/proxy API errors returned with HTTP 200 (JSON/XML/HTML instead of image bytes).
+                        let mime = http?.mimeType?.lowercased() ?? ""
+                        if mime.contains("json") || mime.contains("xml") || mime.contains("html") || mime.hasPrefix("text/") {
+                            sawNotFound = true
+                            continue
+                        }
+                        guard CGImageSourceCreateWithData(data as CFData, nil) != nil else {
+                            sawFailure = true
+                            continue
+                        }
                         // Navidrome answers an artist with no photo with its grey-star placeholder, not an error:
                         // treat it as "no image" so the row keeps its album art (and the answer is remembered).
                         if entry.link.kind == .subsonic, image.id.hasPrefix(ServerArtistImage.subsonicArtistPrefix),
@@ -200,6 +210,7 @@ nonisolated public final class ServerArtworkRegistry: @unchecked Sendable {
         let linksByID = Dictionary(servers.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         guard !linksByID.isEmpty else { return }
         var seenVersions: [String: String] = [:]
+        var registeredInPass = Set<String>()
         defer { applyVersions(seenVersions) }
 
         for track in tracks where track.isJellyfinItem {
@@ -212,7 +223,7 @@ nonisolated public final class ServerArtworkRegistry: @unchecked Sendable {
             if link.kind != .jellyfin {
                 // Subsonic coverArt id / Plex thumb path captured at sync time.
                 guard let coverId = track.serverCoverArtId, !coverId.isEmpty else { continue }
-                if let key = track.artworkKey, !key.isEmpty {
+                if let key = track.artworkKey, !key.isEmpty, registeredInPass.insert(key).inserted {
                     register(key: key, link: link, imageId: coverId, version: version)
                 }
                 continue
@@ -238,16 +249,20 @@ nonisolated public final class ServerArtworkRegistry: @unchecked Sendable {
             }
 
             let albumImageVersion = track.serverCredits?.imageVersion
-            if let key = track.artworkKey, !key.isEmpty {
+            if let key = track.artworkKey, !key.isEmpty, registeredInPass.insert(key).inserted {
                 register(key: key, link: link, imageId: primaryId, fallbackImageId: fallbackId, version: albumImageVersion)
             }
-            let canonKey = ArtworkCacheService.albumArtworkKey(artist: track.artist, album: track.album)
-            register(key: canonKey, link: link, imageId: primaryId, fallbackImageId: fallbackId, version: albumImageVersion)
             if let albId = track.jellyfinAlbumId, !albId.isEmpty {
-                register(key: "jf_album_\(albId)", link: link, imageId: albId, fallbackImageId: track.jellyfinItemId, version: albumImageVersion)
+                let albKey = "jf_album_\(albId)"
+                if registeredInPass.insert(albKey).inserted {
+                    register(key: albKey, link: link, imageId: albId, fallbackImageId: track.jellyfinItemId, version: albumImageVersion)
+                }
             }
             if let itmId = track.jellyfinItemId, !itmId.isEmpty {
-                register(key: "jf_track_\(itmId)", link: link, imageId: itmId, fallbackImageId: track.jellyfinAlbumId)
+                let itmKey = "jf_track_\(itmId)"
+                if registeredInPass.insert(itmKey).inserted {
+                    register(key: itmKey, link: link, imageId: itmId, fallbackImageId: track.jellyfinAlbumId)
+                }
             }
         }
     }

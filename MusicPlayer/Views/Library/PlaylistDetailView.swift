@@ -362,7 +362,9 @@ public struct PlaylistDetailView: View {
                     }
                     .padding(16)
                     .padding(.bottom, 64)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .dismissKeyboardOnDrag()
                 #if os(iOS)
                 // Track scrolling (including the drag that pulls the keyboard down) so hiding the keyboard keeps search open
@@ -372,6 +374,7 @@ public struct PlaylistDetailView: View {
                 }
                 #endif
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .enableInteractivePopGesture()
             .background(libraryStore.settings.appTheme.backgroundColor.ignoresSafeArea())
             .navigationTitle(playlist.name)
@@ -652,7 +655,7 @@ public struct PlaylistDetailView: View {
                     }
                 },
                 onSelectAlbum: {
-                    if let albumObj = libraryStore.findAlbum(title: track.album, artist: track.artist) {
+                    if let albumObj = libraryStore.findAlbum(for: track) {
                         selectedAlbumForNavigation = albumObj
                     }
                 },

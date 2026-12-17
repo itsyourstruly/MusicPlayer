@@ -37,7 +37,9 @@ public struct PlaybackSettingsView: View {
             .padding(.horizontal, 20)
             .padding(.vertical, 24)
             .padding(.bottom, 60)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(libraryStore.settings.appTheme.backgroundColor.ignoresSafeArea())
         .navigationTitle(AppCapitalization.format("PLAYBACK", enabled: isCaps))
         .navigationBarTitleDisplayMode(.inline)

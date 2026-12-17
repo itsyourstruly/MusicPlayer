@@ -36,6 +36,7 @@ public struct FolderHierarchyScanner: Sendable {
     public func parseAudioTrack(
         at url: URL,
         rootFolderURL: URL?,
+        folderID: UUID? = nil,
         knownStat: AudioFileStat? = nil,
         artworkDeduplicator: ArtworkKeyDeduplicator? = nil
     ) async -> Track? {
@@ -63,6 +64,7 @@ public struct FolderHierarchyScanner: Sendable {
                 duration: 0,
                 url: url,
                 dateAdded: knownStat?.creationDate ?? Date(),
+                folderID: folderID,
                 relativePath: relativePath,
                 metadataSource: .folderStructure,
                 tagSnapshot: nil
@@ -236,17 +238,21 @@ public struct FolderHierarchyScanner: Sendable {
             artist: finalArtist,
             album: finalAlbum,
             albumArtist: hierarchy.artist ?? binaryMeta?.albumArtist,
+            composer: binaryMeta?.composer,
+            performer: binaryMeta?.performer,
             genre: binaryMeta?.genre,
             year: hierarchy.year ?? binaryMeta?.year ?? extractedMeta.year,
             trackNumber: finalTrackNumber,
             totalTracks: binaryMeta?.totalTracks,
             discNumber: finalDiscNumber,
+            discTotal: binaryMeta?.discTotal,
             duration: durationSeconds,
             url: url,
             artworkKey: artworkKey,
             dateAdded: creationDate ?? Date(),
             fileInfo: audioFileInfo,
             lyrics: binaryMeta?.lyrics,
+            folderID: folderID,
             relativePath: relativePath,
             metadataSource: .folderStructure,
             tagSnapshot: tagSnap

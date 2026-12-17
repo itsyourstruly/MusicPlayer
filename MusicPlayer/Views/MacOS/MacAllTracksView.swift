@@ -63,6 +63,7 @@ public struct MacAllTracksView: View {
                         ForEach(libraryStore.filteredTracks) { track in
                             MacTrackTableRowView(
                                 track: track,
+                                artworkKey: libraryStore.resolvedArtworkKey(for: track),
                                 isCurrent: playerService.currentTrack?.id == track.id,
                                 isPlaying: playerService.playbackStatus.isPlaying,
                                 playCount: libraryStore.playCount(for: track.id),
@@ -277,6 +278,7 @@ public struct MacAllTracksView: View {
 private struct MacTrackTableRowView: View {
     // Track
     let track: Track
+    let artworkKey: String?
     // Flag indicating if current
     let isCurrent: Bool
     // Flag indicating if playing
@@ -327,7 +329,7 @@ private struct MacTrackTableRowView: View {
 
             // Album Artwork
             AlbumArtworkView(
-                artworkKey: track.artworkKey,
+                artworkKey: artworkKey,
                 title: track.album,
                 subtitle: track.artist,
                 cornerRadius: 3

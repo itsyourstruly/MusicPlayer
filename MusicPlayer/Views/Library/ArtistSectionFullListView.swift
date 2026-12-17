@@ -142,7 +142,9 @@ public struct ArtistSectionFullListView: View {
                 }
             }
             .padding(.bottom, 140) // Space for floating mini player
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .dismissKeyboardOnDrag()
         .enableInteractivePopGesture()
         .navigationDestination(item: $selectedArtistForNavigation) { artist in
@@ -159,5 +161,15 @@ public struct ArtistSectionFullListView: View {
             placement: .navigationBarDrawer(displayMode: .automatic),
             prompt: "SEARCH \(title)..."
         )
+        .task(id: activeAlbums.map(\.id)) {
+            if libraryStore.settings.hideServerAlbumDuplicates {
+                libraryStore.hideVisibleServerDuplicateTracks(among: activeAlbums.flatMap(\.tracks))
+            }
+        }
+        .onChange(of: libraryStore.settings.hideServerAlbumDuplicates) { _, enabled in
+            if enabled {
+                libraryStore.hideVisibleServerDuplicateTracks(among: activeAlbums.flatMap(\.tracks))
+            }
+        }
     }
 }

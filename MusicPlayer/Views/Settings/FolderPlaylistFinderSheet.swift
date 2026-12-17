@@ -140,7 +140,9 @@ struct FolderPlaylistFinderSheet: View {
             }
             .padding(.horizontal, 16)
             .padding(.bottom, 24)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(appTheme.backgroundColor.ignoresSafeArea())
         .navigationTitle(AppCapitalization.format(title, enabled: isCaps))
         .navigationBarTitleDisplayMode(.inline)

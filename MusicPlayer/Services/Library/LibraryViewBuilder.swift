@@ -26,6 +26,8 @@ nonisolated struct LibraryViewSnapshot: Sendable {
     let artists: [Artist]
     let albumsByID: [String: Album]
     let artistsByID: [String: Artist]
+    /// Maps each track ID to its parent album's canonical artwork key so player and track views match the album.
+    let albumArtworkKeyByTrackID: [UUID: String]
     /// Nil when every track is visible (nothing disabled, nothing hidden).
     let visibleTrackIDs: Set<UUID>?
     /// Duplicate copies hidden because a better copy from another enabled source is shown.
@@ -66,6 +68,24 @@ nonisolated enum LibraryViewBuilder {
             }
         }
 
+        func buildAlbumArtworkMap(primary: [Album], fallback: [Album] = []) -> [UUID: String] {
+            var map: [UUID: String] = [:]
+            map.reserveCapacity(input.tracks.count)
+            for album in fallback {
+                guard let key = album.effectiveArtworkKey, !key.isEmpty else { continue }
+                for track in album.tracks where map[track.id] == nil {
+                    map[track.id] = key
+                }
+            }
+            for album in primary {
+                guard let key = album.effectiveArtworkKey, !key.isEmpty else { continue }
+                for track in album.tracks {
+                    map[track.id] = key
+                }
+            }
+            return map
+        }
+
         if input.disabledSourceIDs.isEmpty && hidden.isEmpty && !input.offlineOnly {
             var artistsByID: [String: Artist] = [:]
             artistsByID.reserveCapacity(input.artists.count)
@@ -75,6 +95,7 @@ nonisolated enum LibraryViewBuilder {
             for album in input.albums { albumsByID[album.id] = album }
             return LibraryViewSnapshot(tracks: input.tracks, albums: input.albums, artists: input.artists,
                                        albumsByID: albumsByID, artistsByID: artistsByID,
+                                       albumArtworkKeyByTrackID: buildAlbumArtworkMap(primary: input.albums),
                                        visibleTrackIDs: nil, hiddenDuplicateIDs: [])
         }
 
@@ -122,6 +143,7 @@ nonisolated enum LibraryViewBuilder {
 
         return LibraryViewSnapshot(tracks: tracks, albums: albums, artists: artists,
                                    albumsByID: albumsByID, artistsByID: artistsByID,
+                                   albumArtworkKeyByTrackID: buildAlbumArtworkMap(primary: albums, fallback: input.albums),
                                    visibleTrackIDs: visibleIDs, hiddenDuplicateIDs: hidden)
     }
 
@@ -155,6 +177,38 @@ nonisolated enum LibraryViewBuilder {
             let key = "\(track.discNumber ?? 1)|\(track.trackNumber ?? 0)|\(ServerCredits.nameKey(track.title))"
             buckets[key, default: []].append(track)
         }
+        resolveBuckets(
+            buckets,
+            source: source,
+            order: order,
+            downloaded: downloaded,
+            hidden: &hidden
+        )
+
+        var alternateBuckets: [String: [Track]] = [:]
+        for track in album.alternateTracks where isEnabled(track) && !hidden.contains(track.id) {
+            let baseTitle = ArtistParser.parseTitleFeaturedCredit(track.title).baseTitle
+            let titleKey = ServerCredits.nameKey(baseTitle)
+            let key = titleKey.isEmpty ? ServerCredits.nameKey(track.title) : titleKey
+            guard !key.isEmpty else { continue }
+            alternateBuckets[key, default: []].append(track)
+        }
+        resolveBuckets(
+            alternateBuckets,
+            source: source,
+            order: order,
+            downloaded: downloaded,
+            hidden: &hidden
+        )
+    }
+
+    private static func resolveBuckets(
+        _ buckets: [String: [Track]],
+        source: (Track) -> UUID?,
+        order: [UUID: Int],
+        downloaded: Set<UUID>,
+        hidden: inout Set<UUID>
+    ) {
         for (_, candidates) in buckets where candidates.count >= 2 {
             let sorted = candidates.sorted { $0.duration < $1.duration }
             var cluster: [Track] = [sorted[0]]

@@ -56,6 +56,7 @@ public struct PlaylistsListView: View {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
                         listBody
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             .id("playlistsStandaloneTop")
                     }
                     .scrollDismissesKeyboard(.interactively)
@@ -67,6 +68,7 @@ public struct PlaylistsListView: View {
                         proxy.scrollTo("playlistsStandaloneTop", anchor: .top)
                     }
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(libraryStore.settings.appTheme.backgroundColor.ignoresSafeArea())
                 .searchable(
                     text: $localSearchQuery,

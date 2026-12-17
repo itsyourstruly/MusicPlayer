@@ -90,6 +90,7 @@ public final class AudioPlayerService {
 
     @ObservationIgnored private var localTrackLookupMap: [UUID: Track] = [:]
     public var onResolveTrack: ((UUID) -> Track?)? = nil
+    public var onResolveArtworkKey: ((Track) -> String?)? = nil
 
     /// Registers one or more tracks into the local fast lookup table
     public func registerTracks(_ tracks: [Track]) {
@@ -3786,7 +3787,7 @@ public final class AudioPlayerService {
         let trackID = track.id
         Task { [weak self] in
             guard let self else { return }
-            let artKey = track.artworkKey ?? ""
+            let artKey = self.onResolveArtworkKey?(track) ?? track.artworkKey ?? ""
             var shownData: Data?
             if !artKey.isEmpty, let data = await ArtworkCacheService.shared.loadArtworkAsync(key: artKey) {
                 shownData = data
@@ -3804,6 +3805,12 @@ public final class AudioPlayerService {
 
     /// Bumped on every Now Playing setup; artwork from an older setup (previous track) is ignored.
     private var nowPlayingArtworkGeneration = 0
+
+    /// Refreshes Now Playing artwork for the active track (e.g. after an album cover override changes).
+    public func refreshNowPlayingArtwork() {
+        guard let track = currentTrack else { return }
+        setupNowPlayingInfo(for: track)
+    }
 
     /// Sets the artwork if it still belongs to the current track. Returns false when it was stale.
     private func applyNowPlayingArtwork(_ artwork: MPMediaItemArtwork, generation: Int, trackID: Track.ID) -> Bool {

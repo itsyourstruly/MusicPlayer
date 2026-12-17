@@ -112,7 +112,7 @@ nonisolated public enum ArtistParser: Sendable {
     public static func isSingleArtistException(_ name: String) -> Bool {
         let clean = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if singleArtistExceptions.contains(clean) { return true }
-        if clean.contains("tyler, the creator") || clean.contains("tyler the creator") {
+        if clean == "tyler, the creator" || clean == "tyler the creator" {
             return true
         }
         return false
